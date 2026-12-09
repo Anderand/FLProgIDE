@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "messages": {
+    "да": "yes",
+    "нет": "no",
+    "Предел пакета": "Package limit",
+    "Предел редактора": "Editor limit",
+    "Предел к применению": "Effective limit",
+    "Предел платы подтверждён пакетом": "Board limit confirmed by package",
+    "Сохранённый предел недопустим": "The saved limit is invalid",
+    "Проверка выбранного пакета для OTA": "OTA validation of the selected package",
+    "Предел пакета используется для полного FQBN": "Package limit used for full FQBN",
+    "Предел сохранён для полного FQBN": "Limit saved for full FQBN",
+    "Результат": "Result",
+    "FQBN пакета": "Package FQBN",
+    "Каталог": "Folder",
+    "Источник": "Source",
+    "ОШИБКА": "ERROR",
+    "Примечание": "Note"
+  }
+}

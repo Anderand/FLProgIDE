@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "messages": {
+    "application.name": "Среда прошивки для FLProg",
+    "action.ok": "ОК",
+    "action.cancel": "Отмена",
+    "action.close": "Закрыть",
+    "action.save": "Сохранить",
+    "action.reset": "Сбросить",
+    "action.apply_next_launch": "Изменения вступят в силу при следующем запуске.",
+    "action.default_appearance": "Оформление по умолчанию",
+    "status.ready": "Готово",
+    "status.error": "Ошибка: {message}",
+    "status.item_count": "Элементов: {count}"
+  }
+}
