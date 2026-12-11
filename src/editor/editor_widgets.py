@@ -7,7 +7,35 @@ from tkinter import ttk
 from code_structure import KEYWORDS, scan
 from editor_keys import key_name, modifiers
 from editor_theme import (BG, PANEL, FG, MUTED, ACCENT, BORDER, SELECT,
-                          UI_FAMILY, CODE_FAMILY, FONT_LOG)
+                          UI_FAMILY, FONT_LOG)
+
+
+def _color_luminance(color):
+    """Return a simple perceived brightness estimate for a #RRGGBB color."""
+    red, green, blue = (int(color[index:index+2], 16) for index in (1, 3, 5))
+    return (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255
+
+
+LIGHT_SYNTAX_COLORS = {
+    'comment': '#526b57', 'string': '#83521c', 'number': '#60418f',
+    'keyword': '#145a8e', 'preproc': '#783b78',
+}
+DARK_SYNTAX_COLORS = {
+    'comment': '#7fa98e', 'string': '#d6b98c', 'number': '#b8a5dc',
+    'keyword': '#7bb7ee', 'preproc': '#c5a0c8',
+}
+
+
+def _syntax_colors_for_background(background):
+    return LIGHT_SYNTAX_COLORS if _color_luminance(background) >= 0.62 else DARK_SYNTAX_COLORS
+
+
+LIGHT_EDITOR = _color_luminance(BG) >= 0.62
+SYNTAX_COLORS = _syntax_colors_for_background(BG)
+# FONT_LOG is sourced from the active appearance profile. Keep code readable
+# even when a profile requests a smaller size, and preserve it as the zoom reset.
+EDITOR_FONT_FAMILY = FONT_LOG[0]
+EDITOR_BASE_FONT_SIZE = max(11, int(FONT_LOG[1]))
 
 SNIPPETS = {
     'if': 'if (|condition) {\n    \n}',
@@ -27,14 +55,14 @@ class CodeTab(ttk.Frame):
         self.folded, self.fold_lines, self.pairs, self.bookmarks = {}, {}, {}, []
         self.fold_serial = self.bookmark_serial = 0
         self.structure_source = None
-        self.font_size, self.wrap = 12, False
+        self.font_size, self.wrap = EDITOR_BASE_FONT_SIZE, False
         self.completion = None
         self.selection_steps = []
         self.selection_source = None
         self.gutter = tk.Canvas(self, width=78, bg=BG, highlightthickness=0, cursor='hand2')
         self.gutter.grid(row=0, column=0, sticky='ns')
         self.gutter.bind('<Button-1>', self.gutter_click)
-        self.text = tk.Text(self, wrap='none', undo=True, maxundo=500, font=(CODE_FAMILY, self.font_size),
+        self.text = tk.Text(self, wrap='none', undo=True, maxundo=500, font=(EDITOR_FONT_FAMILY, self.font_size),
             bg=BG, fg=FG, insertbackground=ACCENT, selectbackground=SELECT, selectforeground=FG,
             bd=0, highlightthickness=0, padx=10, pady=12, tabs=(32,), spacing1=1, spacing3=1,
             exportselection=False)
@@ -46,10 +74,9 @@ class CodeTab(ttk.Frame):
         self.text.configure(yscrollcommand=self.scrolled, xscrollcommand=self.hscroll.set)
         self.rowconfigure(0, weight=1)
         self.columnconfigure(1, weight=1)
-        for tag, color in (('comment', '#7fa98e'), ('string', '#d6b98c'), ('number', '#b8a5dc'),
-                           ('keyword', '#7bb7ee'), ('preproc', '#c5a0c8')):
+        for tag, color in SYNTAX_COLORS.items():
             self.text.tag_configure(tag, foreground=color)
-        self.text.tag_configure('current', background='#102944')
+        self.text.tag_configure('current', background=SURFACE if LIGHT_EDITOR else '#102944')
         self.text.tag_configure('search', background='#554a31', foreground='#e8d6a6')
         self.text.tag_configure('bracket', background='#254d67', foreground='#b2d4ef')
         self.text.insert('1.0', source)
@@ -170,7 +197,7 @@ class CodeTab(ttk.Frame):
                 break
             line = index.split('.')[0]
             if line != previous_line:
-                self.gutter.create_text(51, info[1], anchor='ne', text=line, font=(CODE_FAMILY, self.font_size-1),
+                self.gutter.create_text(51, info[1], anchor='ne', text=line, font=(EDITOR_FONT_FAMILY, self.font_size-1),
                     fill=ACCENT if line == active else MUTED)
                 if int(line) in self.fold_lines:
                     self.gutter.create_text(66, info[1], anchor='n', text='▸' if int(line) in folded_lines else '▾',
@@ -585,8 +612,8 @@ class CodeTab(ttk.Frame):
         return None
 
     def zoom(self, delta=0):
-        self.font_size = max(8, min(28, self.font_size+delta)) if delta else 12
-        self.text.configure(font=(CODE_FAMILY, self.font_size), tabs=(int(self.font_size*8/3),))
+        self.font_size = max(9, min(28, self.font_size+delta)) if delta else EDITOR_BASE_FONT_SIZE
+        self.text.configure(font=(EDITOR_FONT_FAMILY, self.font_size), tabs=(int(self.font_size*8/3),))
         self.schedule_redraw()
         return 'break'
 

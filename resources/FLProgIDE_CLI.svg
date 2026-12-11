@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img">
+  <title>FLProg IDE CLI</title>
+  <desc>A navy terminal window with a teal command prompt and a white CLI caption on larger icons.</desc>
+  <style>
+    #terminal-small { display: none; }
+    @media (max-width: 31px) {
+      #terminal-small { display: inline; }
+      #terminal-large { display: none; }
+    }
+  </style>
+  <rect x="14" y="21" width="228" height="214" rx="39" fill="#0c1a31" stroke="#358b97" stroke-width="8"/>
+  <path d="M22 69H234" stroke="#245369" stroke-width="6"/>
+  <circle cx="49" cy="47" r="6" fill="#43dfcb"/>
+  <circle cx="68" cy="47" r="6" fill="#408fa4"/>
+  <circle cx="87" cy="47" r="6" fill="#408fa4"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g id="terminal-small" stroke="#49f0d7" stroke-width="20">
+      <path d="M64 103l45 37-45 38M137 179h49"/>
+    </g>
+    <g id="terminal-large">
+      <path d="M61 94l36 26-36 26M117 147h42" stroke="#49f0d7" stroke-width="15"/>
+      <path d="M96 177H76q-7 0-7 7v23q0 7 7 7h20M122 177v37h27M174 177h24m-12 0v37m-12 0h24"
+            stroke="#effcff" stroke-width="11"/>
+    </g>
+  </g>
+</svg>

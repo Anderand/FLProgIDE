@@ -1,4 +1,5 @@
 """Discoverable editor actions, keyboard routing, find and replace."""
+import os
 import re
 import tkinter as tk
 from tkinter import ttk
@@ -21,13 +22,14 @@ class EditorFeatures:
 
     def command_groups(self):
         d = lambda method, *args: lambda: self.doc_action(method, *args)
+        close_windows = [('Закрыть все окна FLProg IDE', '', self.close_all_windows)] if os.name == 'nt' else []
         return {
             'Файл': [('Открыть проект…', 'Ctrl+O', self.open_project), ('Открыть папку проекта', '', self.open_project_folder),
                      ('Новый проект…', 'Ctrl+N', self.new_project),
                      ('Быстро открыть файл…', 'Ctrl+P', self.quick_open), ('Сохранить', 'Ctrl+S', self.save_current),
                      ('Сохранить всё', 'Ctrl+Shift+S', self.save_all_action), ('Закрыть вкладку', 'Ctrl+W', self.close_tab),
                      ('Вернуть закрытую вкладку', 'Ctrl+Shift+T', self.reopen_tab),
-                     ('Настройки…', '', self.settings_dialog)],
+                     ('Настройки…', '', self.settings_dialog)] + close_windows,
             'Правка': [('Отменить', 'Ctrl+Z', d('undo')), ('Повторить', 'Ctrl+Y / Ctrl+Shift+Z', d('redo')),
                        ('Вырезать', 'Ctrl+X', d('cut')), ('Копировать', 'Ctrl+C', d('copy')), ('Вставить', 'Ctrl+V', d('paste')),
                        ('Выделить всё', 'Ctrl+A', d('select_all')), ('Выделить строку', 'Ctrl+L', d('select_line')),

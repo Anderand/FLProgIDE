@@ -20,6 +20,8 @@
     "Сохранить": "Save",
     "Сохранить всё": "Save all",
     "Закрыть вкладку": "Close tab",
+    "Закрыть все окна FLProg IDE": "Close all FLProg IDE windows",
+    "Группа окон FLProg IDE недоступна": "The FLProg IDE window group is unavailable",
     "Вернуть закрытую вкладку": "Reopen closed tab",
     "Настройки…": "Settings…",
     "Правка": "Edit",

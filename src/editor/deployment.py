@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from builtin_tools import prepare_builtin_tools
+from settings_store import load_settings
 
 
 
@@ -22,21 +23,15 @@ def load_user_settings(root):
     """Seed per-user settings once, preserving the installed defaults unchanged."""
     root = Path(root).resolve()
     target = user_settings_path(root)
-    if not target.is_file():
-        source = root / 'config/settings.json'
-        if source.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with target.open('x', encoding='utf-8') as stream:
-                    stream.write(source.read_text(encoding='utf-8-sig'))
-            except FileExistsError:
-                pass
-    if target.is_file():
-        value = json.loads(target.read_text(encoding='utf-8-sig'))
-        if not isinstance(value, dict):
+    source = root / 'config/settings.json'
+    if target.is_file() or target.with_name(target.name + '.bak').is_file():
+        return load_settings(target)
+    if source.is_file():
+        defaults = json.loads(source.read_text(encoding='utf-8-sig'))
+        if not isinstance(defaults, dict):
             raise ValueError('settings.json должен содержать объект настроек.')
-        return value
-    return {}
+        return load_settings(target, defaults, seed=True)
+    return load_settings(target)
 
 
 def integration_directory(root, settings=None):

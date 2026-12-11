@@ -9,9 +9,13 @@ import shutil
 import subprocess
 import time
 import tkinter as tk
+import warnings
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from settings_store import load_settings, save_settings
+from project_display import project_display_name
 from build_service import BuildService, diagnostic
 from editor_widgets import ACCENT, BG, FG, MUTED, PANEL, CodeTab
 from editor_features import EditorFeatures
@@ -19,6 +23,7 @@ from board_manager import HardwareFeatures
 from board_service import split_fqbn
 from deployment import (portable_defaults, sketch_path, path_values, save_path_settings,
                         resolve_path, flprog_path_values, FLPROG_DIRECTORIES,
+                        PATH_FIELDS,
                         app_data_root, integration_directory, user_settings_path,
                         load_user_settings)
 from flprog_transfer import WorkspaceLease, acknowledge_transfer, cleanup_transfers, is_reparse, tree_fingerprint
@@ -40,6 +45,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[2]
 APP_TITLE = 'FLProg IDE 0.17.4'
+WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
           "ESP32-S3 Dev Module": "esp32:esp32:esp32s3", "ESP32-C3 Dev Module": "esp32:esp32:esp32c3"}
@@ -54,6 +60,27 @@ def contained(path, parent):
         return True
     except ValueError:
         return False
+
+
+def _path_values_changed(root, current, proposed):
+    """Compare resolved paths so unchanged, unavailable development defaults remain untouched."""
+    for key in set(PATH_FIELDS) | ({'flprog_root'} if 'flprog_root' in proposed else set()):
+        if key not in proposed:
+            continue
+        before = resolve_path(root, current.get(key, ''))
+        after = resolve_path(root, proposed.get(key, ''))
+        if before != after:
+            return True
+    return False
+
+
+def _save_dialog_paths_and_appearance(root, settings, current_paths, proposed_paths,
+                                      appearance_profile, theme, ui_font_size):
+    """Validate paths only when changed, then persist the requested appearance."""
+    updated = (save_path_settings(root, settings, proposed_paths)
+               if _path_values_changed(root, current_paths, proposed_paths) else {})
+    appearance_profile.save(theme=theme, ui_font_size=ui_font_size)
+    return updated
 
 
 def _locale_source_map(*catalogs):
@@ -109,6 +136,13 @@ def _project_archive_snapshot(project):
 class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
     def __init__(self, config_path=CONFIG, startup=True, appearance_root=None):
         super().__init__()
+        if os.name == 'nt':
+            try:
+                icon = str(ROOT / 'resources/FLProgIDE.ico')
+                self.iconbitmap(default=icon)
+                self.iconbitmap(icon)
+            except tk.TclError as exc:
+                warnings.warn('FLProg IDE window icon could not be loaded: ' + str(exc), RuntimeWarning)
         self.config_path = Path(config_path)
         self.language_config_path = self.config_path.with_name('language.json')
         self.config_data = self.load_config()
@@ -143,6 +177,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.closed_tabs = []
         self.diagnostics, self.history = {}, {}
         self.project = self.main_file = None
+        self.project_display = None
         self.last_export = None
         self.workspace_lease = None
         self.transfer_keep = 10
@@ -156,6 +191,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.make_ui()
         self.bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self.close_app)
+        self._window_group = None
+        if os.name == 'nt':
+            self.bind('<Map>', self._register_window_group, add='+')
         self.poll_job = self.after(80, self.poll)
         self.load_history()
         self.refresh_libraries()
@@ -170,30 +208,25 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                     "cli_config": str(ROOT / "config/arduino-cli.yaml"), "fqbn": BOARDS["ESP32S · FLProg"],
                     "jobs": 0, "auto_build": False, "language": "ru"}
         if self.config_path == CONFIG:
-            try:
-                settings.update(load_user_settings(ROOT))
-            except (OSError, ValueError):
-                pass
-        sources = [self.config_path]
-        for source in sources:
-            try:
-                data = json.loads(source.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    settings.update(data)
-                    break
-            except (OSError, ValueError):
-                pass
+            saved = load_user_settings(ROOT)
+        else:
+            saved = load_settings(self.config_path)
+        settings.update(saved)
         settings.update(portable_defaults(ROOT, settings))
+        self._settings_baseline = deepcopy(settings)
         return settings
 
     def persist(self):
         if self.main_file:
             self.config_data["last_file"] = str(self.main_file)
         try:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            self.config_path.write_text(json.dumps(self.config_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            save_settings(self.config_path, self.config_data, baseline=self._settings_baseline)
+            # Store this window's view, so future writes merge only local changes.
+            self._settings_baseline = deepcopy(self.config_data)
+            return True
         except OSError as exc:
             self.append_output("Не удалось сохранить настройки: %s\n" % exc, "error")
+            return False
 
     def _prune_cache_best_effort(self):
         if prune_cache is None:
@@ -438,7 +471,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.board_var.set(translate_text(self.board_name(), locale))
         self.update_side_info()
         self.update_menu_states()
-        title = (self.project.name + ' — ' if self.project else '') + self.app_title
+        title = (self.project_display + ' — ' if self.project else '') + self.app_title
         self.title(title)
 
     def ensure_idle(self):
@@ -492,13 +525,18 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 self.workspace_lease.close()
             self.workspace_lease = lease
         self.project, self.main_file = path.parent, primary
+        try:
+            self.project_display = project_display_name(self.work_root, self.project)
+        except OSError as exc:
+            self.project_display = self.project.name
+            self.append_output(str(exc) + '\n', 'error')
         self.load_project_board()
-        self.project_name.configure(text=self.project.name)
-        self.title(self.project.name + " — " + self.app_title)
+        self.project_name.configure(text=self.project_display)
+        self.title(self.project_display + " — " + self.app_title)
         self.refresh_project()
         self.open_doc(path)
         self.persist()
-        self.set_status("Проект: " + str(self.project))
+        self.set_status("Проект: " + self.project_display + " — " + str(self.project))
         return True
 
     def new_project(self):
@@ -662,7 +700,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.project_tree.delete(*self.project_tree.get_children())
         self.tree_paths.clear()
         if self.project:
-            root = self.project_tree.insert("", "end", text=self.project.name, open=True)
+            root = self.project_tree.insert("", "end", text=self.project_display, open=True)
             self.tree_paths[root] = self.project
             self.populate_tree(self.project_tree, root, self.project, self.tree_paths)
 
@@ -1481,9 +1519,11 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 if not 0 <= jobs <= 256:
                     raise ValueError("Число процессов должно быть от 0 до 256.")
                 fill_flprog_paths()
-                updated = save_path_settings(ROOT, self.config_data, {key: var.get() for key, var in values.items() if key != 'jobs'})
-                self.appearance_profile.save(theme=theme_codes[appearance_theme.get()],
-                                             ui_font_size=int(appearance_size.get()))
+                updated = _save_dialog_paths_and_appearance(
+                    ROOT, self.config_data, current_paths,
+                    {key: var.get() for key, var in values.items() if key != 'jobs'},
+                    self.appearance_profile, theme_codes[appearance_theme.get()],
+                    int(appearance_size.get()))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 messagebox.showerror("Настройки", str(exc), parent=dialog)
                 return
@@ -1522,6 +1562,25 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         dialog.grab_set()
 
 
+    def _register_window_group(self, event):
+        if event.widget is self and self._window_group is None:
+            from window_group import EditorWindowGroup
+            try:
+                self._window_group = EditorWindowGroup(self.winfo_id(), ROOT, self.work_root)
+            except OSError as exc:
+                self.append_output(str(exc) + '\n', 'error')
+
+    def close_all_windows(self):
+        if self._window_group is None:
+            self.set_status(translate_text('Группа окон FLProg IDE недоступна', self.language))
+            return
+        try:
+            self._window_group.request_peer_closes()
+        except OSError as exc:
+            self.append_output(str(exc) + '\n', 'error')
+            return
+        self.close_app()
+
     def close_app(self):
         if self.hardware_busy:
             self.set_status('Дождитесь завершения операции с пакетами перед закрытием')
@@ -1531,7 +1590,10 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             return
         if not self.confirm_documents():
             return
-        self.persist()
+        if not self.persist():
+            return
+        if self._window_group is not None:
+            self._window_group.unregister()
         self.cancel_chord()
         self.cancel_auto()
         self.after_cancel(self.poll_job)
@@ -1542,6 +1604,15 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
 
 if __name__ == "__main__":
     import argparse
+    if os.name == 'nt':
+        import ctypes
+        set_app_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+        set_app_id.argtypes = [ctypes.c_wchar_p]
+        set_app_id.restype = ctypes.c_long
+        result = set_app_id(WINDOWS_APP_ID)
+        if result != 0:
+            warnings.warn('FLProg IDE taskbar identity could not be set: %#x' % (result & 0xFFFFFFFF),
+                          RuntimeWarning)
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument('--project', type=Path, help='Arduino sketch to open')
     parser.add_argument('--fqbn', help='Board identifier including its options')
