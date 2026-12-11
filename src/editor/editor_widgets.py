@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 from code_structure import KEYWORDS, scan
 from editor_keys import key_name, modifiers
-from editor_theme import (BG, PANEL, FG, MUTED, ACCENT, BORDER, SELECT,
+from editor_theme import (BG, PANEL, SURFACE, FG, MUTED, ACCENT, BORDER, SELECT,
                           UI_FAMILY, FONT_LOG)
 
 
