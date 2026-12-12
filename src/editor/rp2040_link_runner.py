@@ -2,6 +2,7 @@
 from __future__ import print_function
 
 import os
+import ntpath
 import re
 import json
 import subprocess
@@ -63,6 +64,28 @@ def _relative_token(path, build_path):
     return relative
 
 
+def _standard_core_archive(path, build_path):
+    """Relativize only Arduino CLI's standard cached core.a beside sketches/<id>."""
+    build_path = str(build_path)
+    path = str(path)
+    windows_paths = os.name == 'nt' or bool(ntpath.splitdrive(build_path)[0]) or '\\' in build_path
+    pathmod = ntpath if windows_paths else os.path
+    normalized_build = pathmod.normpath(pathmod.abspath(build_path))
+    if pathmod.basename(pathmod.dirname(normalized_build)).casefold() != 'sketches':
+        return None
+    cache_root = pathmod.dirname(pathmod.dirname(normalized_build))
+    candidate = pathmod.normpath(pathmod.abspath(pathmod.join(normalized_build, path)))
+    if pathmod.basename(candidate).casefold() != 'core.a':
+        return None
+    digest = pathmod.basename(pathmod.dirname(candidate))
+    if not re.fullmatch(r'[0-9a-fA-F]{32}', digest):
+        return None
+    expected = pathmod.normpath(pathmod.join(cache_root, 'cores', digest, 'core.a'))
+    if pathmod.normcase(candidate) != pathmod.normcase(expected):
+        return None
+    return pathmod.relpath(expected, normalized_build)
+
+
 def _rewrite_wl_argument(argument, build_path):
     for prefix in ('-Wl,--script=', '-Wl,--script,', '-Wl,-Map,', '-Wl,-Map='):
         if argument.startswith(prefix):
@@ -96,7 +119,10 @@ def _rewrite_arguments(arguments, build_path):
             rewritten.append('@' + _relative_token(argument[1:], build_path))
         elif argument.startswith('-Wl,'):
             rewritten.append(_rewrite_wl_argument(argument, build_path))
-        elif argument.casefold().endswith(('.o', '.obj', '.a')):
+        elif argument.casefold().endswith('.a'):
+            standard_core = _standard_core_archive(argument, build_path)
+            rewritten.append(standard_core if standard_core is not None else _relative_token(argument, build_path))
+        elif argument.casefold().endswith(('.o', '.obj')):
             rewritten.append(_relative_token(argument, build_path))
         else:
             rewritten.append(argument)

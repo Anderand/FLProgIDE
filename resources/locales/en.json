@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "messages": {
-    "application.name": "FLProg IDE 0.18.2",
+    "application.name": "FLProg IDE 0.18.3",
     "action.ok": "OK",
     "action.cancel": "Cancel",
     "action.close": "Close",
@@ -298,7 +298,9 @@
     "Каталоги": "Paths",
     "Оформление": "Appearance",
     "Файл конфигурации CLI": "CLI configuration file",
-    "Параллельные процессы · 0 = автоматически": "Parallel jobs · 0 = automatic",
+    "Параллельные процессы · 0 = авто по памяти и CPU": "Parallel jobs · 0 = automatic based on memory and CPU",
+    "авто (ОЗУ и CPU)": "auto (RAM, CPU)",
+    "При 0 число процессов зависит от доступной памяти и CPU.\nПлату и её параметры выберите в меню «Платы».\nКэш повторно используется, если исходники не менялись.": "At 0, job count uses available memory and CPU.\nSelect and configure a board in the Boards menu.\nThe cache is reused when sources are unchanged.",
     "Собирать автоматически через секунду после сохранения": "Build automatically one second after saving",
     "Плата и её параметры — в меню «Платы».\nКэш сборки используется автоматически, если исходники и зависимости не изменились.": "Use the Boards menu to select a board and configure its options.\nThe build cache is reused automatically when sources and dependencies are unchanged.",
     "Общий размер кэшей: %s": "Total cache size: %s",

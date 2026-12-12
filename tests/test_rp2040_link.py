@@ -173,6 +173,35 @@ class Rp2040PrepareTests(unittest.TestCase):
 
 
 class Rp2040RunnerTests(unittest.TestCase):
+    def test_standard_cli_core_archive_is_relative_for_absolute_and_mixed_paths(self):
+        digest = '57add50ec7b1d39230eed4c5d1c05287'
+        with tempfile.TemporaryDirectory(prefix='rp2040_cache_Иван_') as folder:
+            cache = Path(folder) / 'cache'
+            build = cache / 'sketches' / '5E0C4A564A3932DFF75E62394C69D114'
+            archive = cache / 'cores' / digest / 'core.a'
+            build.mkdir(parents=True)
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b'core archive fixture')
+            absolute_mixed = str(archive).replace('\\', '/')
+            relative_mixed = '..\\../cores/' + digest + '\\core.a'
+            rewritten = rp2040_link_runner._rewrite_arguments(
+                [absolute_mixed, relative_mixed], str(build))
+        self.assertEqual(rewritten, [os.path.join('..', '..', 'cores', digest, 'core.a')] * 2)
+
+    def test_only_exact_standard_core_cache_archive_gets_special_rewrite(self):
+        digest = '57add50ec7b1d39230eed4c5d1c05287'
+        with tempfile.TemporaryDirectory(prefix='rp2040_cache_scope_') as folder:
+            cache = Path(folder) / 'cache'
+            build = cache / 'sketches' / 'build-id'
+            build.mkdir(parents=True)
+            user_archive = Path(folder) / 'user-libraries' / 'cores' / digest / 'core.a'
+            unrelated = cache / 'libraries' / digest / 'core.a'
+            bad_hash = cache / 'cores' / 'custom-name' / 'core.a'
+            inside_user_archive = build / 'user.a'
+            rewritten = rp2040_link_runner._rewrite_arguments(
+                [str(user_archive), str(unrelated), str(bad_hash), str(inside_user_archive)], str(build))
+        self.assertEqual(rewritten, [str(user_archive), str(unrelated), str(bad_hash), 'user.a'])
+
     def test_only_build_contained_paths_are_rewritten_across_slash_styles(self):
         with tempfile.TemporaryDirectory(prefix='rp2040_build_中文_') as folder:
             root = Path(folder) / 'build directory'

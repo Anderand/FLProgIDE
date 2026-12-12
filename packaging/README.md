@@ -1,4 +1,4 @@
-# Переносимая поставка FLProg IDE 0.18.2 для Windows x64
+# Переносимая поставка FLProg IDE 0.18.3 для Windows x64
 
 Базовый комплект зависимостей — FLProgIDE_0.17.4_Windows_Portable_2026-12-11_r3.zip. Его SHA-256 равен `2E5B4B00E40075576DE3BBD630F8AE45208C045A3144DA24E8642AF98B58863F`. Архив хранится отдельно от исходного кода. Это обязательный вход для повторения поставки с теми же версиями Python/Tk, CLI, Cube, инструментов ESP и ресурсами восстановления.
 
@@ -7,7 +7,7 @@
 Из корня репозитория запустите следующую команду в PowerShell. Для воспроизводимости используйте одну версию Python и библиотеки сжатия. Каталог назначения должен существовать.
 
 ```powershell
-python -B packaging/build_portable.py --base "E:\FLP\deliveries\FLProgIDE_0.17.4_Windows_Portable_2026-12-11_r3.zip" --output "E:\FLP\deliveries\FLProgIDE_0.18.2_Windows_Portable_2026-12-12.zip"
+python -B packaging/build_portable.py --base "E:\FLP\deliveries\FLProgIDE_0.17.4_Windows_Portable_2026-12-11_r3.zip" --output "E:\FLP\deliveries\FLProgIDE_0.18.3_Windows_Portable_2026-12-12.zip"
 ```
 
 Упаковщик сверяет SHA-256 базы с манифестом и версию в заголовке редактора. Он создаёт ZIP с единственной папкой `FLProgIDE`, проверяет CRC и записывает контрольную сумму архива рядом с ним в файл `.zip.sha256`. Существующие файлы сохраняются, для повторного запуска выберите новое имя. Внутренний файл `FLProgIDE/SHA256SUMS.txt` покрывает файлы приложения. Версии зависимостей определяются контрольной суммой исходного архива.

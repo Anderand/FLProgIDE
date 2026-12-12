@@ -1,10 +1,13 @@
 # FLProg IDE
 
-**Версия 0.18.2** · [Скачать для Windows x64](https://github.com/Anderand/FLProgIDE/releases/tag/v0.18.2) · [Инструкция по установке](packaging/portable/INSTALL-RU.txt) · [Что изменилось и как проверяли](docs/0.18.2-results-ru.md) · [Состав переносимой сборки](packaging/README.md)
+**Версия 0.18.3** · [Релиз и контрольные суммы](https://github.com/Anderand/FLProgIDE/releases/tag/v0.18.3) · [Инструкция по установке](packaging/portable/INSTALL-RU.txt) · [Результаты проверки](docs/0.18.3-results-ru.md) · [Состав переносимой сборки](packaging/README.md)
+
+- [Полная версия для Windows x64](https://github.com/Anderand/FLProgIDE/releases/download/v0.18.3/FLProgIDE_0.18.3_Windows_Portable_2026-12-12.zip) — для первой установки и обновления с версий до 0.18.2.
+- [Обновление с 0.18.2 до 0.18.3](https://github.com/Anderand/FLProgIDE/releases/download/v0.18.3/FLProgIDE_0.18.2_to_0.18.3_Update.zip) — закройте IDE, скопируйте папку `FLProgIDE` из ZIP в `bin` с объединением папок и заменой файлов. Сохраните существующие каталоги `runtime` и `tools`.
 
 FLProg IDE позволяет просматривать и редактировать скетчи, собирать проекты FLProg и загружать прошивки. Распакуйте папку `FLProgIDE` из переносимого ZIP в `bin` установленного FLProg. Для самостоятельного запуска используйте `FLP2-Editor.bat`, для передачи проекта из FLProg — `start.bat`. Рабочие настройки, проекты, журналы и кэш хранятся в `%APPDATA%/flprog/ide`.
 
-В этом выпуске исправлены блокировки COM-портов и работа компоновщика с путями Windows для ядра RP2040 6.0.0. Добавлен опрос Arduino Due через уже доступный SAM-BA. Для ESP OTA с паролем требуется штатный `espota.py` из пакета плат. Подробности есть в [заметках к выпуску](packaging/portable/RELEASE-NOTES-RU.txt).
+Для автоматического выбора числа процессов установите **Настройки → Сборка → Параллельные процессы → 0**. IDE учтёт доступную память и число логических процессоров. Если компьютеру не хватит памяти при параллельной компиляции, в авторежиме IDE один раз повторит её с меньшим числом процессов. Также исправлена повторная сборка RP2040 и RP2350 при кириллице в пути к кэшированному ядру. [Заметки к выпуску](packaging/portable/RELEASE-NOTES-RU.txt)
 
 ## Изменения комплекта 0500
 

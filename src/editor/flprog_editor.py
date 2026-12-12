@@ -55,7 +55,7 @@ except ImportError:
     inspect_cache = clear_cache = prune_cache = None
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_TITLE = 'FLProg IDE 0.18.2'
+APP_TITLE = 'FLProg IDE 0.18.3'
 WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
@@ -399,8 +399,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
 
     def update_side_info(self):
         jobs = int(self.config_data.get("jobs", 0))
-        threads = str(jobs) if jobs else ("auto (%d)" % (os.cpu_count() or 1)
-                                          if self.language == 'en' else "авто (%d)" % (os.cpu_count() or 1))
+        threads = str(jobs) if jobs else translate_text("авто (ОЗУ и CPU)", self.language)
         auto = ("enabled" if self.config_data.get("auto_build") else "disabled") if self.language == 'en' else (
             "включена" if self.config_data.get("auto_build") else "выключена")
         template = translate_text("Потоки: %s\nАвтосборка: %s\nПостоянный кэш включён", self.language)
@@ -923,6 +922,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         service_project = self.project if self.project else None
         start_error = None
         try:
+            self.service.language = self.language
             accepted = self.service.start(cli, config, self.config_data["fqbn"], int(self.config_data["jobs"]), service_project, kind,
                                           libraries=self.config_data.get('extra_libraries', []),
                                           warnings=options.get('warnings'), verbose=options.get('verbose', False),
@@ -1758,7 +1758,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             row=2, column=0, columnspan=2, sticky='w', pady=(8, 16))
         current_paths.setdefault('integration_dir', str(integration_directory(ROOT, self.config_data)))
         groups = [(build_page, [('arduino_cli', 'Инструмент сборки FLProg IDE'), ('cli_config', 'Файл конфигурации сборки'),
-                               ('jobs', 'Параллельные процессы · 0 = автоматически')]),
+                               ('jobs', 'Параллельные процессы · 0 = авто по памяти и CPU')]),
                   (paths_page, [('packages_dir', 'Пакеты ядер — папка packages'),
                                 ('flprog_libraries', 'Собственные библиотеки FLProg и RT_HW'),
                                 ('ide_libraries', 'Библиотеки Arduino IDE'),
@@ -1778,7 +1778,10 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         values['flprog_root'].trace_add('write', root_changed)
         auto = tk.BooleanVar(value=bool(self.config_data.get("auto_build")))
         ttk.Checkbutton(build_page, text="Собирать автоматически через секунду после сохранения", variable=auto).grid(row=6, column=0, columnspan=2, sticky="w", pady=(20, 12))
-        self.label(build_page, "Плата и её параметры — в меню «Платы».\nКэш сборки используется автоматически, если исходники и зависимости не изменились.", justify="left", font=FONT_SMALL, fg=MUTED).grid(row=7, column=0, columnspan=2, sticky="w")
+        build_help = _local_message(self.language,
+            "При 0 число процессов зависит от доступной памяти и CPU.\nПлату и её параметры выберите в меню «Платы».\nКэш повторно используется, если исходники не менялись.",
+            "At 0, job count uses available memory and CPU.\nSelect and configure a board in the Boards menu.\nThe cache is reused when sources are unchanged.")
+        self.label(build_page, build_help, justify="left", font=FONT_SMALL, fg=MUTED).grid(row=7, column=0, columnspan=2, sticky="w")
         self.label(build_page, 'Кэш сборки', font=FONT_HEADING).grid(row=8, column=0, columnspan=2, sticky='w', pady=(18, 6))
         cache_size_var = tk.StringVar(value=translate_text('Размер: неизвестен', self.language))
         cache_bytes = [None]

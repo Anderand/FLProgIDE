@@ -22,6 +22,7 @@ from firmware_export import create_staging, publish_payload
 from firmware_manager import resolve_profile, memory_plan, inspect_package, validate_build_output
 from owned_process import spawn_owned_process, terminate_owned_tree, close_owned_tree
 from local_libraries import compile_library_arguments, remap_project_library_arguments
+from build_jobs import plan_jobs, format_jobs, is_host_oom
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?:\s*(fatal error|error|warning|note):\s*(.*)$")
@@ -462,7 +463,15 @@ class BuildService:
         if target:
             result['upload'] = public_target(target)
         result['fqbn'] = command[command.index('--fqbn') + 1]
-        result['jobs'] = int(command[command.index('--jobs') + 1]) if '--jobs' in command else None
+        requested_jobs = None
+        if '--jobs' in command:
+            try:
+                requested_jobs = int(command[command.index('--jobs') + 1])
+            except (TypeError, ValueError, IndexError):
+                requested_jobs = None
+        result['requested_jobs'] = requested_jobs
+        result['jobs'] = requested_jobs
+        result['compile_attempts'] = 0
         activity_lock = None
         activity_entered = False
         try:
@@ -645,6 +654,8 @@ class BuildService:
                     def run_step(arguments, password=None):
                         self._check_cancelled()
                         emit(subprocess.list2cmdline(arguments) + '\n\n')
+                        if len(arguments) > 1 and arguments[1] == 'compile':
+                            result['compile_attempts'] += 1
                         process = self._spawn_upload_process(arguments, password=password, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -689,6 +700,8 @@ class BuildService:
                                             'data section' in lowered or 'sram' in lowered or 'dram' in lowered or
                                             'iram' in lowered or 'область памяти' in lowered or 'озу' in lowered):
                                         result['compiler_errors'].append(line.strip())
+                                    if is_host_oom(line) and line.strip() not in result['compiler_errors']:
+                                        result['compiler_errors'].append(line.strip())
                                     elif ('cannot open linker script file' in lowered and
                                           'memmap_default.ld' in lowered and 'invalid argument' in lowered):
                                         result['compiler_errors'].append(line.strip())
@@ -726,13 +739,52 @@ class BuildService:
                         result['failed_stage'] = 'Компиляция'
                         self._set_stage('compiling', 'Компиляция…')
                         actual = _prepare_rp2040_link(actual, fqbn, app_root, emit)
+                        auto_jobs = requested_jobs == 0
+                        language = getattr(self, 'language', 'ru')
+                        english = (language or 'ru').lower().split('-', 1)[0] == 'en'
+                        if auto_jobs:
+                            plan = plan_jobs(0)
+                            result['jobs'] = plan.jobs
+                            actual[actual.index('--jobs') + 1] = str(plan.jobs)
+                            emit(format_jobs(plan, language=language) + '\n')
                         result['code'] = run_step(actual)
+                        if result['code'] != 0 and auto_jobs and result['jobs'] > 1 and any(
+                                is_host_oom(line) for line in result['compiler_errors']):
+                            self._check_cancelled()
+                            reduced = max(1, result['jobs'] // 2)
+                            retry_plan = plan_jobs(0)
+                            retry_jobs = max(1, min(reduced, retry_plan.jobs))
+                            retry_actual = list(actual)
+                            retry_actual[retry_actual.index('--jobs') + 1] = str(retry_jobs)
+                            output_index = retry_actual.index('--output-dir') if '--output-dir' in retry_actual else None
+                            if output_index is not None:
+                                retry_root = Path(artifacts_context.enter_context(tempfile.TemporaryDirectory(
+                                    prefix='compile-retry-', dir=str(artifacts.parent))))
+                                if retry_root.resolve().parent != artifacts.parent.resolve():
+                                    raise ValueError('Каталог повторной компиляции создан вне временной папки операции.')
+                                artifacts = retry_root
+                                retry_actual[output_index + 1] = str(retry_root)
+                            result['compiler_errors'].clear()
+                            emit(('The computer ran out of memory. Retrying compilation with %d jobs.\n' if english else
+                                  'Компьютеру не хватило памяти. Повтор компиляции · потоков %d.\n') % retry_jobs)
+                            result['jobs'] = retry_jobs
+                            result['code'] = run_step(retry_actual)
                         result['compiler_exit_code'] = result['code']
                         result['compile_seconds'] = round(time.perf_counter() - compile_started, 3)
                         result['stage_seconds']['compile'] = result['compile_seconds']
                         if result['code'] != 0:
                             result['failure_reason'] = _compiler_failure_note(
                                 result['compiler_errors'], 'Компилятор вернул код %s.' % result['code'])
+                            if any(is_host_oom(line) for line in result['compiler_errors']):
+                                hint = (('The computer ran out of memory. Try reducing the number of build jobs.'
+                                         if result['jobs'] and result['jobs'] > 1 else
+                                         'The computer ran out of memory. Close other applications and try again.') if english else
+                                        ('Компьютеру не хватает оперативной памяти. Попробуйте уменьшить число потоков компиляции.'
+                                         if result['jobs'] and result['jobs'] > 1 else
+                                         'Компьютеру не хватает оперативной памяти. Освободите память и повторите сборку.'))
+                                if hint not in result['failure_reason']:
+                                    result['failure_reason'] = hint + '\n' + result['failure_reason']
+                                emit(hint + '\n')
                             memory = _compiler_memory_overflow(result['compiler_errors'])
                             if memory and memory['kind'] == 'flash':
                                 result['flash_overage_bytes'] = memory['bytes']
