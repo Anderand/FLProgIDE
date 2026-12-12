@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import os
 sys.dont_write_bytecode = True
 import time
 import uuid
@@ -19,7 +20,9 @@ from local_libraries import regular_library_files
 from deployment import (portable_defaults, app_data_root, runtime_paths,
                         load_user_settings, configure_temporary_directory)
 from flprog_transfer import (RECEIPT, compilation_profile, is_handoff_child, menu_input,
-                             preferences_file, tree_fingerprint)
+                             preferences_file, tree_fingerprint, atomic_json_write,
+                             launch_result_path, validate_launch_request, LaunchRequestLock,
+                             release_transfer_claim)
 from rt_hw_formatter import format_rt_hw_file
 
 
@@ -38,6 +41,9 @@ def load_handoff(root=ROOT):
         raise ValueError('Поля incoming_dir, mode и fqbn должны быть строками.')
     if not isinstance(settings['keep_generated_projects'], int) or settings['keep_generated_projects'] < 1:
         raise ValueError('keep_generated_projects должно быть целым числом не меньше 1.')
+    timeout = settings.get('open_timeout_seconds', 30)
+    if not isinstance(timeout, (int, float)) or not 1 <= timeout <= 120:
+        raise ValueError('open_timeout_seconds должно быть числом от 1 до 120.')
     return settings
 
 
@@ -58,6 +64,37 @@ def find_input(argument, incoming):
 
 
 def import_sketch(source, root=ROOT, incoming=None, claim=True, preferences_template=None):
+    source = Path(source)
+    parent = app_data_root(root) / 'projects/from-flprog'
+    parent.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
+    final_container = parent / stamp
+    staging = parent / ('.staging-' + stamp)
+    if final_container.exists() or staging.exists():
+        raise ValueError('Идентификатор передачи уже существует; повторите запрос.')
+    staging.mkdir()
+    try:
+        target, record = _import_sketch_into(source, root, incoming, claim, preferences_template,
+                                             stamp, staging, final_container)
+        if final_container.exists():
+            raise ValueError('Папка передачи уже создана другим запросом.')
+        os.rename(str(staging), str(final_container))
+        target = final_container / target.relative_to(staging)
+        return target, record
+    except Exception:
+        try:
+            # staging is a UUID-named IDE-owned folder. Reject links before its cleanup.
+            for path in staging.rglob('*'):
+                if path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0) & 0x400:
+                    raise ValueError('Временная копия содержит ссылку; сохранена для ручной проверки: ' + str(staging))
+            if staging.exists() and staging.parent.resolve() == parent.resolve():
+                shutil.rmtree(str(staging))
+        except OSError:
+            pass
+        raise
+
+
+def _import_sketch_into(source, root, incoming, claim, preferences_template, stamp, container, final_container):
     # Keep a new workspace for each generation. A later press in FLProg cannot
     # silently overwrite edits already open in Studio, or race a running build.
     source = Path(source)
@@ -71,8 +108,6 @@ def import_sketch(source, root=ROOT, incoming=None, claim=True, preferences_temp
     if not name[0].isalpha():
         name = 'sketch_' + name
     name = name[:63]
-    stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
-    container = app_data_root(root) / 'projects/from-flprog' / stamp
     project = container / name
     project.mkdir(parents=True)
     target = project / (name + '.ino')
@@ -98,8 +133,10 @@ def import_sketch(source, root=ROOT, incoming=None, claim=True, preferences_temp
     if libraries_folder.exists():
         regular_library_files(libraries_folder)
         shutil.copytree(str(libraries_folder), str(project / 'libraries'))
-    record = {'source': str(source), 'project': str(target), 'source_sha256': hashlib.sha256(raw).hexdigest(),
+    final_target = final_container / name / (name + '.ino')
+    record = {'source': str(source), 'project': str(final_target), 'source_sha256': hashlib.sha256(raw).hexdigest(),
               'imported': stamp, 'created_at_ns': time.time_ns()}
+    created_receipt = None
     if incoming:
         # Preserve every generated file before giving the editor ownership.
         for entry in source.parent.iterdir():
@@ -134,11 +171,84 @@ def import_sketch(source, root=ROOT, incoming=None, claim=True, preferences_temp
                 with (source.parent / RECEIPT).open('x', encoding='utf-8') as stream:
                     json.dump({'token': receipt['token']}, stream)
                 record['receipt'] = receipt
+                created_receipt = source.parent / RECEIPT
             except FileExistsError:
                 # A prior handoff still owns the input; do not take over its deletion.
                 pass
-    (container / 'handoff.json').write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+    try:
+        atomic_json_write(container / 'handoff.json', record)
+    except Exception:
+        if created_receipt is not None:
+            try:
+                if json.loads(created_receipt.read_text(encoding='utf-8')).get('token') == receipt['token']:
+                    created_receipt.unlink()
+            except (OSError, ValueError):
+                pass
+        raise
     return target, record
+
+
+def wait_for_editor_open(result_path, request_id, project, process, timeout=30, expected_fqbn=''):
+    """Require an editor acknowledgement for this exact launch request and project."""
+    deadline = time.monotonic() + timeout
+    result_path = Path(result_path)
+    expected_project = Path(project).resolve()
+
+    def read_ack():
+        if not result_path.is_file():
+            return None
+        try:
+            result = json.loads(result_path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(result, dict) or result.get('request_id') != request_id:
+            raise ValueError('Файл подтверждения не соответствует идентификатору запроса.')
+        try:
+            actual_project = Path(result.get('project', '')).resolve()
+        except (OSError, TypeError, ValueError):
+            actual_project = None
+        if actual_project != expected_project:
+            raise ValueError('Редактор подтвердил открытие другого проекта.')
+        if expected_fqbn:
+            actual_fqbn = result.get('fqbn') or ''
+            try:
+                actual_normal = split_fqbn(actual_fqbn)
+                expected_normal = split_fqbn(expected_fqbn)
+            except ValueError:
+                raise ValueError('Некорректный профиль платы в подтверждении запуска.')
+            if actual_normal != expected_normal:
+                raise ValueError('Редактор открыл проект с другим профилем платы.')
+        if result.get('status') == 'opened':
+            return result
+        if result.get('status') in ('error', 'timeout'):
+            raise ValueError(result.get('error') or 'Редактор не смог подтвердить открытие проекта.')
+        return None
+
+    while time.monotonic() < deadline:
+        result = read_ack()
+        if result:
+            return result
+        code = process.poll()
+        if code is not None:
+            error = 'Редактор завершился до подтверждения открытия (код %s).' % code
+            with LaunchRequestLock(result_path, timeout=30):
+                result = read_ack()
+                if result:
+                    return result
+                if not result_path.exists():
+                    atomic_json_write(result_path, {'request_id': request_id, 'status': 'error',
+                        'project': str(expected_project), 'fqbn': expected_fqbn, 'error': error}, exclusive=True)
+            raise ValueError(error)
+        time.sleep(0.1)
+    error = 'Редактор не подтвердил открытие проекта за %d секунд.' % timeout
+    with LaunchRequestLock(result_path, timeout=30):
+        result = read_ack()
+        if result:
+            return result
+        if not result_path.exists():
+            atomic_json_write(result_path, {'request_id': request_id, 'status': 'timeout',
+                'project': str(expected_project), 'fqbn': expected_fqbn, 'error': error}, exclusive=True)
+    raise TimeoutError(error)
 
 
 def main(argv=None):
@@ -154,6 +264,7 @@ def main(argv=None):
     paths = runtime_paths(ROOT)
     logs = paths['logs_dir']
     logs.mkdir(parents=True, exist_ok=True)
+    record = None
     try:
         settings = load_handoff()
         # Opening a normal handoff must never inherit an older auto-build mode
@@ -197,7 +308,7 @@ def main(argv=None):
                                         claim=claim, preferences_template=preferences_template)
         record.update(mode=mode, fqbn=fqbn, compilation=profile,
                       keep_generated_projects=settings['keep_generated_projects'])
-        (project.parent.parent / 'handoff.json').write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+        atomic_json_write(project.parent.parent / 'handoff.json', record)
         if mode != 'prepare':
             pythonw = ROOT / 'runtime/pythonw.exe'
             if not pythonw.is_file():
@@ -210,16 +321,45 @@ def main(argv=None):
             if args.flprog_menu:
                 command.append('--flprog-menu')
             log = logs / ('handoff-editor-' + record['imported'] + '.log')
+            request_id = uuid.uuid4().hex
+            result_path = launch_result_path(ROOT, request_id)
+            validate_launch_request(ROOT, request_id, result_path)
+            command += ['--launch-request-id', request_id, '--launch-result', str(result_path)]
             with log.open('w', encoding='utf-8') as output:
                 process = subprocess.Popen(command, cwd=str(ROOT), stdout=output, stderr=output,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            record.update(pid=process.pid, editor_log=str(log))
-        (logs / 'last-handoff.json').write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+            try:
+                acknowledgement = wait_for_editor_open(result_path, request_id, project, process,
+                                                        timeout=settings.get('open_timeout_seconds', 30),
+                                                        expected_fqbn=fqbn)
+            except Exception as exc:
+                if 'receipt_released' not in record:
+                    record['receipt_released'] = release_transfer_claim(record)
+                record.update(launch_status='error', launch_error=str(exc), launch_request_id=request_id,
+                              launch_result=str(result_path), editor_log=str(log), pid=process.pid)
+                atomic_json_write(project.parent.parent / 'handoff.json', record)
+                raise ValueError('%s. Входные файлы сохранены. Журнал: %s' % (exc, log))
+            record.update(launch_status='opened', launch_request_id=request_id,
+                          launch_result=str(result_path), editor_log=str(log), pid=process.pid,
+                          opened_project=acknowledgement.get('project'), opened_fqbn=acknowledgement.get('fqbn'))
+        try:
+            atomic_json_write(logs / 'last-handoff.json', record)
+        except OSError as exc:
+            record['last_handoff_write_error'] = str(exc)
         print('Код принят: ' + str(project))
         print('Режим: ' + mode)
         return 0
     except (OSError, ValueError, KeyError) as exc:
         message = 'Ошибка передачи из FLProg: ' + str(exc)
+        if record:
+            if 'receipt_released' not in record:
+                record['receipt_released'] = release_transfer_claim(record)
+            record.update(launch_status='error', launch_error=str(exc))
+            try:
+                project_path = Path(record['project'])
+                atomic_json_write(project_path.parent.parent / 'handoff.json', record)
+            except (OSError, KeyError, ValueError):
+                pass
         (logs / 'handoff-error.log').write_text(message + '\n', encoding='utf-8')
         print(message, file=sys.stderr)
         return 2

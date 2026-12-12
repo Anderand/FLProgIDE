@@ -2,6 +2,7 @@
 import queue
 import threading
 import time
+from collections import OrderedDict
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -86,6 +87,10 @@ class BoardManager(tk.Toplevel):
         self.metadata_serial = 0
         self.details_generation = 0
         self.selected_board = None
+        self.board_filter_job = None
+        self._board_filter_key = None
+        self._board_filter_cache = OrderedDict()
+        self._updating_board_tree = False
         self.compile_busy = bool(app.busy or app.service.running)
         self.pending_board = None
         self.catalog_data = None
@@ -176,7 +181,7 @@ class BoardManager(tk.Toplevel):
         self.label(left, 'Поиск среди установленных плат', font=FONT_SMALL, fg=MUTED).pack(anchor='w', pady=(0, 8))
         entry = ttk.Entry(left, textvariable=self.board_filter)
         entry.pack(fill='x', pady=(0, 8))
-        self.board_filter.trace_add('write', lambda *_: self.filter_boards())
+        self.board_filter.trace_add('write', lambda *_: self.schedule_filter_boards())
         self.board_tree = self.tree(left, [('core', 'Пакет')], [105], show='tree headings')
         self.board_tree.column('#0', width=205, minwidth=145, stretch=True)
         self.board_tree.heading('#0', text='Производитель / плата')
@@ -449,7 +454,12 @@ class BoardManager(tk.Toplevel):
         self.catalog_data = data
         self.app._board_catalog_cache = data
         self.app._board_catalog_key = self.service_key
+        boards_changed = data['boards'] != self.boards
         self.boards = data['boards']
+        self._board_filter_cache.clear()
+        self._board_filter_key = None
+        if boards_changed:
+            self.board_tree.delete(*self.board_tree.get_children())
         self.platforms = {p['id']: p for p in data.get('platforms', [])}
         self.packages_requested = bool(data.get('platforms_complete', 'platforms' in data))
         if not self.app.busy:
@@ -506,24 +516,65 @@ class BoardManager(tk.Toplevel):
         self.filter_boards()
         self.filter_packages()
 
+    def schedule_filter_boards(self):
+        if self.board_filter_job:
+            self.after_cancel(self.board_filter_job)
+        self.board_filter_job = self.after(120, self.filter_boards)
+
     def filter_boards(self):
-        previous = self.board_tree.selection()
-        self.board_tree.delete(*self.board_tree.get_children())
+        self.board_filter_job = None
         text = self.board_filter.get().strip().casefold()
+        filter_key = (bool(self.flprog_only.get()), text)
+        if filter_key == self._board_filter_key:
+            return
+        self._board_filter_key = filter_key
+        rows = self._board_filter_cache.get(filter_key)
+        if rows is None:
+            rows = grouped_board_rows(self.boards, filter_key[0], text)
+            self._board_filter_cache[filter_key] = rows
+            while len(self._board_filter_cache) > 32:
+                self._board_filter_cache.popitem(last=False)
+        else:
+            self._board_filter_cache.move_to_end(filter_key)
+        desired_vendors, desired_families, desired_boards = {}, {}, {}
         leaf_count = 0
-        for maker, family, members in grouped_board_rows(self.boards, self.flprog_only.get(), text):
+        for maker, family, members in rows:
             vendor_iid = 'vendor::' + maker.casefold().replace(' ', '_')
-            if not self.board_tree.exists(vendor_iid):
-                self.board_tree.insert('', 'end', iid=vendor_iid, text=maker, values=('',), tags=('group',), open=True)
+            desired_vendors[vendor_iid] = maker
             family_iid = vendor_iid + '::' + family
-            self.board_tree.insert(vendor_iid, 'end', iid=family_iid, text=board_family_label(family), values=('',), tags=('group',), open=True)
+            desired_families[family_iid] = (vendor_iid, board_family_label(family))
             for board in members:
-                self.board_tree.insert(family_iid, 'end', iid=board['fqbn'], text=board['name'],
-                    values=(':'.join(board['fqbn'].split(':')[:2]),))
+                desired_boards[board['fqbn']] = (family_iid, board['name'],
+                    ':'.join(board['fqbn'].split(':')[:2]))
                 leaf_count += 1
+        selected = self.board_tree.selection()
+        self._updating_board_tree = True
+        try:
+            # Remove only rows that left the filtered result. Existing rows stay
+            # in place, so Treeview does not rebuild thousands of Tcl items per key.
+            for vendor in self.board_tree.get_children(''):
+                for family in self.board_tree.get_children(vendor):
+                    for board in self.board_tree.get_children(family):
+                        if board not in desired_boards:
+                            self.board_tree.delete(board)
+                    if family not in desired_families:
+                        self.board_tree.delete(family)
+                if vendor not in desired_vendors:
+                    self.board_tree.delete(vendor)
+            for vendor, maker in desired_vendors.items():
+                if not self.board_tree.exists(vendor):
+                    self.board_tree.insert('', 'end', iid=vendor, text=maker, values=('',), tags=('group',), open=True)
+            for family, (vendor, label) in desired_families.items():
+                if not self.board_tree.exists(family):
+                    self.board_tree.insert(vendor, 'end', iid=family, text=label, values=('',), tags=('group',), open=True)
+            for board, (family, name, package) in desired_boards.items():
+                if not self.board_tree.exists(board):
+                    self.board_tree.insert(family, 'end', iid=board, text=name, values=(package,))
+            if selected and selected[0] in desired_boards:
+                self.board_tree.selection_set(selected[0])
+        finally:
+            self._updating_board_tree = False
         self.board_count.configure(text='Показано %d плат' % leaf_count)
-        if previous and self.board_tree.exists(previous[0]) and self.board_tree.parent(previous[0]):
-            self.board_tree.selection_set(previous)
 
     @staticmethod
     def vendor_label(vendor):
@@ -534,6 +585,8 @@ class BoardManager(tk.Toplevel):
         return board_family_label(family)
 
     def select_board(self, _event=None):
+        if self._updating_board_tree:
+            return
         selected = self.board_tree.selection()
         if not selected:
             return
@@ -651,7 +704,9 @@ class BoardManager(tk.Toplevel):
         def accepted(_details):
             if self.selected_board != split_fqbn(fqbn)[0] or self.mutations_blocked():
                 return
-            self.app.apply_board_profile(fqbn, name)
+            if self.app.apply_board_profile(fqbn, name) is False:
+                self.status.configure(text='Плата применена в текущем окне, но записать настройки не удалось.', fg=ERROR)
+                return
             self.status.configure(text='Плата и параметры сохранены для проекта ' + (self.app.project.name if self.app.project else '(нового)'), fg=ACCENT)
         config = self.catalog_data.get('config') if self.catalog_data else None
         self.request_metadata('Проверяю параметры', lambda: self.service.details(fqbn, configuration=config), accepted,
@@ -803,8 +858,11 @@ class HardwareFeatures:
             self.config_data.setdefault('project_boards', {})[str(self.project.resolve()).casefold()] = fqbn
         self.cancel_auto()
         self.board_var.set(self.board_name())
-        self.persist()
+        if self.persist() is False:
+            self.set_status('Плата применена в текущем окне; записать настройки не удалось.')
+            return False
         self.set_status('Плата и параметры сохранены: ' + name)
+        return True
 
     def load_project_board(self):
         profiles = self.config_data.setdefault('project_boards', {})

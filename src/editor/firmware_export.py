@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 from shared_build_cache import regular_files
+from firmware_hash import sha256_file
 
 
 def _check_directory(path):
@@ -56,9 +57,8 @@ def publish_payload(payload, app_root, project, fqbn, timestamp, compile_seconds
             raise ValueError('Выходной файл использует зарезервированное имя flp2-export.json.')
         resolved = path.resolve()
         resolved.relative_to(payload)
-        content = path.read_bytes()
-        records.append({'path': name, 'size': len(content),
-                        'sha256': hashlib.sha256(content).hexdigest()})
+        size, digest = sha256_file(path)
+        records.append({'path': name, 'size': size, 'sha256': digest})
     metadata = {'fqbn': fqbn, 'source_project': str(Path(project).resolve()),
                 'timestamp': timestamp, 'build_seconds': compile_seconds, 'files': records}
     (payload / 'flp2-export.json').write_text(

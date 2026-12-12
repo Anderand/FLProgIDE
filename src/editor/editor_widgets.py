@@ -5,6 +5,7 @@ import re
 import tkinter as tk
 from tkinter import ttk
 from code_structure import KEYWORDS, scan
+from editor_offsets import LineOffsetMap
 from editor_keys import key_name, modifiers
 from editor_theme import (BG, PANEL, SURFACE, FG, MUTED, ACCENT, BORDER, SELECT,
                           UI_FAMILY, FONT_LOG)
@@ -48,13 +49,20 @@ SNIPPETS = {
 class CodeTab(ttk.Frame):
     def __init__(self, parent, path, source, changed, cursor, readonly=False):
         super().__init__(parent)
-        self.path, self.saved_text, self.disk_bytes = path, source, path.read_bytes()
+        # open_doc has already read these bytes to decode the source.  Keep the
+        # attribute for save conflict checks without causing a second disk read.
+        self.path, self.saved_text, self.disk_bytes = path, source, None
         self.readonly, self.dirty = readonly, False
+        self.revision = 0
         self.changed_callback, self.cursor_callback = changed, cursor
-        self.highlight_job = self.redraw_job = None
+        self.highlight_job = self.redraw_job = self.dirty_job = None
+        self.search_refresh_callback = None
         self.folded, self.fold_lines, self.pairs, self.bookmarks = {}, {}, {}, []
         self.fold_serial = self.bookmark_serial = 0
         self.structure_source = None
+        self.offset_map = LineOffsetMap(source)
+        self.offset_revision = 0
+        self.offset_edit_modified = False
         self.font_size, self.wrap = EDITOR_BASE_FONT_SIZE, False
         self.completion = None
         self.selection_steps = []
@@ -71,7 +79,7 @@ class CodeTab(ttk.Frame):
         self.vscroll.grid(row=0, column=2, sticky='ns')
         self.hscroll = ttk.Scrollbar(self, orient='horizontal', command=self.text.xview)
         self.hscroll.grid(row=1, column=1, sticky='ew')
-        self.text.configure(yscrollcommand=self.scrolled, xscrollcommand=self.hscroll.set)
+        self.text.configure(yscrollcommand=self.scrolled, xscrollcommand=self.xscrolled)
         self.rowconfigure(0, weight=1)
         self.columnconfigure(1, weight=1)
         for tag, color in SYNTAX_COLORS.items():
@@ -95,17 +103,29 @@ class CodeTab(ttk.Frame):
             self.text.bind('<<%s>>' % virtual, lambda e, action=fn: action())
         if readonly:
             self.text.configure(state='disabled')
-        self.highlight()
+        self.highlight_job = self.after_idle(self.highlight)
         self.cursor_changed()
 
     def content(self):
         return self.text.get('1.0', 'end-1c')
 
     def offset(self, index):
-        return len(self.text.get('1.0', index))
+        self.ensure_offset_map()
+        return self.offset_map.offset(self.text.index(index))
 
     def index_at(self, offset):
-        return self.text.index('1.0+%dc' % offset)
+        self.ensure_offset_map()
+        return self.offset_map.index(offset)
+
+    def ensure_offset_map(self):
+        modified = bool(self.text.edit_modified())
+        if self.offset_revision != self.revision or (modified and not self.offset_edit_modified):
+            self.update_offset_map(self.content())
+
+    def update_offset_map(self, source):
+        self.offset_map = LineOffsetMap(source)
+        self.offset_revision = self.revision
+        self.offset_edit_modified = bool(self.text.edit_modified())
 
     def selection(self):
         try:
@@ -128,20 +148,38 @@ class CodeTab(ttk.Frame):
         if not self.text.edit_modified():
             return
         self.text.edit_modified(False)
-        self.dirty = self.content() != self.saved_text
+        self.revision += 1
+        self.offset_revision = -1
+        self.offset_edit_modified = False
+        self.dirty = True
         self.changed_callback(self)
         if self.highlight_job:
             self.after_cancel(self.highlight_job)
-        self.highlight_job = self.after(160, self.highlight)
+        # Delay the full lexical scan until typing pauses.  Revision checks
+        # keep bracket highlighting correct while the old structure is stale.
+        self.highlight_job = self.after(300, self.highlight)
+        if self.dirty_job:
+            self.after_cancel(self.dirty_job)
+        self.dirty_job = self.after(180, self.refresh_dirty)
         self.schedule_redraw()
+
+    def refresh_dirty(self):
+        self.dirty_job = None
+        dirty = self.content() != self.saved_text
+        if dirty != self.dirty:
+            self.dirty = dirty
+            self.changed_callback(self)
 
     def mark_saved(self):
         self.saved_text, self.disk_bytes = self.content(), self.path.read_bytes()
         self.dirty = False
+        if self.dirty_job:
+            self.after_cancel(self.dirty_job)
+            self.dirty_job = None
         self.changed_callback(self)
 
     def ensure_structure(self):
-        if self.content() != self.structure_source:
+        if self.revision != getattr(self, 'structure_revision', -1):
             self.highlight()
 
     def highlight(self):
@@ -149,12 +187,19 @@ class CodeTab(ttk.Frame):
             self.after_cancel(self.highlight_job)
             self.highlight_job = None
         source = self.content()
+        self.update_offset_map(source)
         spans, self.pairs = scan(source)
         self.structure_source = source
+        self.structure_revision = self.revision
         for tag in ('comment', 'string', 'number', 'keyword', 'preproc'):
             self.text.tag_remove(tag, '1.0', 'end')
+        grouped = {}
         for tag, start, end in spans:
-            self.text.tag_add(tag, self.index_at(start), self.index_at(end))
+            grouped.setdefault(tag, []).extend((self.offset_map.index(start), self.offset_map.index(end)))
+        # One Tcl call per chunk instead of one Python/Tcl round trip per token.
+        for tag, indices in grouped.items():
+            for begin in range(0, len(indices), 400):
+                self.text.tag_add(tag, *indices[begin:begin+400])
         self.fold_lines = {}
         for start, end in self.pairs.items():
             if start >= end or source[start] != '{':
@@ -179,6 +224,13 @@ class CodeTab(ttk.Frame):
     def scrolled(self, first, last):
         self.vscroll.set(first, last)
         self.schedule_redraw()
+        if self.search_refresh_callback:
+            self.search_refresh_callback()
+
+    def xscrolled(self, first, last):
+        self.hscroll.set(first, last)
+        if self.search_refresh_callback:
+            self.search_refresh_callback()
 
     def schedule_redraw(self, _event=None):
         if self.redraw_job is None:
@@ -211,22 +263,34 @@ class CodeTab(ttk.Frame):
             index = next_index
 
     def cursor_changed(self, _event=None):
-        self.text.tag_remove('current', '1.0', 'end')
-        self.text.tag_add('current', 'insert linestart', 'insert lineend+1c')
+        if '__current_start' in self.text.mark_names():
+            self.text.tag_remove('current', '__current_start', '__current_end')
+        self.text.mark_set('__current_start', 'insert linestart')
+        self.text.mark_set('__current_end', 'insert lineend+1c')
+        self.text.mark_gravity('__current_start', 'left')
+        self.text.mark_gravity('__current_end', 'right')
+        self.text.tag_add('current', '__current_start', '__current_end')
         self.text.tag_lower('current')
         self.highlight_bracket()
         self.schedule_redraw()
         self.cursor_callback(self)
 
     def highlight_bracket(self):
-        self.text.tag_remove('bracket', '1.0', 'end')
-        if self.content() != self.structure_source:
+        if '__bracket_start' in self.text.mark_names():
+            self.text.tag_remove('bracket', '__bracket_start', '__bracket_end')
+            self.text.mark_unset('__bracket_start', '__bracket_end')
+        if self.revision != getattr(self, 'structure_revision', -1):
             return
         pos = self.offset('insert')
         for candidate in (pos, pos-1):
             if candidate in self.pairs:
                 for offset in (candidate, self.pairs[candidate]):
                     self.text.tag_add('bracket', self.index_at(offset), self.index_at(offset+1))
+                first = min(candidate, self.pairs[candidate])
+                self.text.mark_set('__bracket_start', self.index_at(first))
+                self.text.mark_set('__bracket_end', self.index_at(max(candidate, self.pairs[candidate])+1))
+                self.text.mark_gravity('__bracket_start', 'left')
+                self.text.mark_gravity('__bracket_end', 'right')
                 break
 
     def jump_bracket(self):

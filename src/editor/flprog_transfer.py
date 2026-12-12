@@ -5,6 +5,10 @@ import msvcrt
 import os
 import re
 import shutil
+import errno
+import time
+import tempfile
+import uuid
 from pathlib import Path
 
 from board_service import make_fqbn, option_defaults, validate_options
@@ -13,6 +17,88 @@ from board_service import make_fqbn, option_defaults, validate_options
 RECEIPT = '.flp2-received.json'
 GENERATED_NAME = r'prj_[0-9]+'
 WORKSPACE_NAME = r'[0-9]{8}-[0-9]{6}-[a-f0-9]{8}'
+
+
+def atomic_json_write(path, value, exclusive=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with temporary.open('w', encoding='utf-8', newline='') as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if exclusive:
+            if os.name == 'nt':
+                # Windows os.rename is atomic and fails if the destination exists.
+                os.rename(str(temporary), str(path))
+            else:
+                os.link(str(temporary), str(path))
+        else:
+            os.replace(str(temporary), str(path))
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def launch_result_path(root, request_id):
+    if not re.fullmatch(r'[0-9a-f]{32}', str(request_id)):
+        raise ValueError('Неверный идентификатор запроса запуска.')
+    from deployment import app_data_root
+    return (app_data_root(root) / 'logs/launch-results' / (request_id + '.json')).resolve()
+
+
+def validate_launch_request(root, request_id, result_path):
+    expected = launch_result_path(root, request_id)
+    supplied = Path(result_path).resolve()
+    if supplied != expected:
+        raise ValueError('Файл результата запуска должен находиться в launch-results и соответствовать идентификатору запроса.')
+    return expected
+
+
+def normalize_direct_sketch_argument(arguments):
+    """Translate only a first positional .ino into --project without losing argv text."""
+    values = list(arguments)
+    if values and not str(values[0]).startswith('-') and Path(values[0]).suffix.casefold() == '.ino':
+        return ['--project', values[0]] + values[1:]
+    return values
+
+
+class LaunchRequestLock:
+    """Serialize timeout cancellation against the editor's final open acknowledgement."""
+    def __init__(self, result_path, timeout=30):
+        self.path = Path(result_path).with_suffix('.lock')
+        self.timeout = timeout
+        self.stream = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.stream = self.path.open('a+b')
+        started = time.monotonic()
+        try:
+            import msvcrt
+            while True:
+                try:
+                    self.stream.seek(0)
+                    msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    return self
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if self.timeout is not None and time.monotonic() - started >= self.timeout:
+                        raise TimeoutError('Истекло время ожидания блокировки запроса запуска.')
+                    time.sleep(0.05)
+        except Exception:
+            self.stream.close()
+            self.stream = None
+            raise
+
+    def __exit__(self, *_args):
+        if self.stream:
+            self.stream.close()
+            self.stream = None
 
 
 def preferences_file(folder, fallback=None):
@@ -225,7 +311,28 @@ def remove_received_source(record):
         return False
 
 
-def acknowledge_transfer(root, project):
+def release_transfer_claim(record):
+    """Remove only this IDE's receipt marker after a failed launch; keep source files."""
+    receipt = record.get('receipt') if isinstance(record, dict) else None
+    if not receipt:
+        return False
+    folder = Path(receipt.get('folder', ''))
+    marker = folder / RECEIPT
+    try:
+        if not is_handoff_child(folder, receipt.get('incoming', '')):
+            return False
+        if folder.stat().st_ctime_ns != receipt.get('created_ns'):
+            return False
+        value = json.loads(marker.read_text(encoding='utf-8'))
+        if value.get('token') != receipt.get('token'):
+            return False
+        marker.unlink()
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def validate_transfer(root, project):
     container = Path(project).parent
     if not owned_child(container, Path(root) / 'projects/from-flprog', WORKSPACE_NAME):
         raise ValueError('Некорректная рабочая папка передачи.')
@@ -236,9 +343,15 @@ def acknowledge_transfer(root, project):
     # Only acknowledge an exact working copy before removing the generated input.
     if tree_fingerprint(project) != record.get('files'):
         raise ValueError('Рабочая копия отличается от принятого скетча; исходная папка сохранена.')
+    return record
+
+
+def acknowledge_transfer(root, project, remove_source=True):
+    record = validate_transfer(root, project)
+    container = Path(project).parent
     record['accepted'] = True
-    record['source_removed'] = remove_received_source(record)
-    record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+    record['source_removed'] = remove_received_source(record) if remove_source else False
+    atomic_json_write(container / 'handoff.json', record)
     return record
 
 

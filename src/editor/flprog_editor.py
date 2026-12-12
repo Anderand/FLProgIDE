@@ -1,16 +1,16 @@
 """FLProg IDE: project editor, compilation and firmware workspace."""
 from __future__ import annotations
 import json
-import hashlib
 import os
 import queue
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import tkinter as tk
 import warnings
-import zipfile
 from copy import deepcopy
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -20,13 +20,16 @@ from build_service import BuildService, diagnostic
 from editor_widgets import ACCENT, BG, FG, MUTED, PANEL, CodeTab
 from editor_features import EditorFeatures
 from board_manager import HardwareFeatures
-from board_service import split_fqbn
+from board_service import BoardService, split_fqbn, version_key
 from deployment import (portable_defaults, sketch_path, path_values, save_path_settings,
                         resolve_path, flprog_path_values, FLPROG_DIRECTORIES,
                         PATH_FIELDS,
                         app_data_root, integration_directory, user_settings_path,
                         load_user_settings)
-from flprog_transfer import WorkspaceLease, acknowledge_transfer, cleanup_transfers, is_reparse, tree_fingerprint
+from flprog_transfer import (WorkspaceLease, acknowledge_transfer, cleanup_transfers, is_reparse,
+                            tree_fingerprint, validate_transfer, remove_received_source)
+from flprog_transfer import (validate_launch_request, LaunchRequestLock,
+                            atomic_json_write)
 from rt_hw_formatter import format_rt_hw_board_headers, has_formatted_rt_hw_board_headers
 from upload_manager import UploadFeatures
 from firmware_dialog import FirmwareManagerDialog
@@ -38,13 +41,21 @@ from editor_theme import (SURFACE, BORDER, ERROR, SELECT, NAVY, NAV_TEXT, NAV_MU
 from appearance_profile import AppearanceProfile, THEMES
 from localization import load_catalog, supported_locales, translate_text
 from tk_localization import install_tk_translation
+from board_info_dialog import BoardInfoDialog
+from board_probe import (discover_devices, device_key, probe_esp, probe_stm32,
+                         probe_avr, resolve_current_device, resolve_esptool_path,
+                         discover_bootsel_targets, probe_bootsel, probe_sam)
+from port_service import UploadPortLock
+from project_archive import (ArchiveCancelled, create_project_archive, destination_signature,
+                             project_archive_entries, project_archive_snapshot,
+                             project_file_snapshot, project_zip_snapshot)
 try:
     from cache_maintenance import inspect_cache, clear_cache, prune_cache
 except ImportError:
     inspect_cache = clear_cache = prune_cache = None
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_TITLE = 'FLProg IDE 0.17.4'
+APP_TITLE = 'FLProg IDE 0.18.2'
 WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
@@ -53,6 +64,10 @@ TEXT_EXTENSIONS = {".ino", ".h", ".hpp", ".c", ".cpp", ".s", ".txt", ".json", ".
 
 def duration(seconds):
     return "%02d:%05.2f" % (int(seconds // 60), seconds % 60)
+
+
+def _local_message(language, russian, english):
+    return russian if language == 'ru' else english
 
 def contained(path, parent):
     try:
@@ -98,40 +113,11 @@ def _locale_source_map(*catalogs):
 
 
 _ARCHIVE_OMIT_ROOT_DIRS = {'build', '.build', 'cache', '.cache', 'caches', 'logs', '.logs'}
+_project_archive_entries = project_archive_entries
+_project_file_snapshot = project_file_snapshot
+_project_archive_snapshot = project_archive_snapshot
+_project_zip_snapshot = project_zip_snapshot
 
-
-def _project_archive_entries(project):
-    if is_reparse(project):
-        raise ValueError('Папка скетча не должна быть ссылкой: ' + str(project))
-    files, empty_dirs = [], []
-    for current, directories, names in os.walk(str(project), topdown=True, followlinks=False):
-        current_path = Path(current)
-        directories[:] = [name for name in directories if name.casefold() not in _ARCHIVE_OMIT_ROOT_DIRS]
-        for name in directories + names:
-            path = current_path / name
-            if is_reparse(path):
-                raise ValueError('Ссылки в скетче не поддерживаются: ' + str(path))
-        if not directories and not names:
-            empty_dirs.append(current_path)
-        files.extend(current_path / name for name in names)
-    return files, empty_dirs
-
-
-def _project_file_snapshot(files, project):
-    result = {}
-    for path in files:
-        digest = hashlib.sha256()
-        with path.open('rb') as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                digest.update(chunk)
-        result[path.relative_to(project).as_posix()] = digest.hexdigest()
-    return result
-
-
-def _project_archive_snapshot(project):
-    files, empty_dirs = _project_archive_entries(project)
-    file_hashes = _project_file_snapshot(files, project)
-    return file_hashes, sorted(path.relative_to(project).as_posix() for path in empty_dirs)
 
 class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
     def __init__(self, config_path=CONFIG, startup=True, appearance_root=None):
@@ -158,7 +144,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             self.language = 'ru'
         self.config_data['language'] = self.language
         install_tk_translation(self.language)
-        self.app_title = 'FLProg IDE 0.17.4'
+        self.app_title = APP_TITLE
         default_config = self.config_path.resolve() == Path(CONFIG).resolve()
         profile_root = Path(appearance_root) if appearance_root else (self.work_root if default_config else self.config_path.parent)
         custom_snapshot = None if appearance_root or default_config else profile_root / 'appearance.json'
@@ -182,11 +168,14 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.workspace_lease = None
         self.transfer_keep = 10
         self.busy = self.pending_save = False
+        self._archive_job = None
+        self._cache_clear_active = False
+        self._close_after_background = False
         self.started = self.pending_action = self.auto_job = None
         self.memory = {}
         self.events = queue.Queue()
         self.service = BuildService(self.events, Path(self.config_data.get('logs_dir') or self.work_root / 'logs') / 'studio')
-        self._prune_cache_best_effort()
+        self._cache_prune_job = self.after(1200, self._start_cache_prune)
         self.configure_styles()
         self.make_ui()
         self.bind_shortcuts()
@@ -201,12 +190,13 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             candidate = Path(self.config_data.get("last_file", ""))
             if candidate.is_file() and candidate.suffix.lower() == ".ino":
                 self.set_project(candidate)
-        self.after(200, self.lift)
+        self._lift_job = self.after(200, self.lift)
 
     def load_config(self):
         settings = {"arduino_cli": str(ROOT / "tools/arduino-cli/arduino-cli.exe"),
                     "cli_config": str(ROOT / "config/arduino-cli.yaml"), "fqbn": BOARDS["ESP32S · FLProg"],
-                    "jobs": 0, "auto_build": False, "language": "ru"}
+                    "jobs": 0, "auto_build": False, "language": "ru",
+                    "profile_cache_limit_mib": 1024, "total_cache_limit_mib": 0}
         if self.config_path == CONFIG:
             saved = load_user_settings(ROOT)
         else:
@@ -232,9 +222,16 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         if prune_cache is None:
             return
         try:
-            prune_cache(self.work_root)
+            prune_cache(self.work_root,
+                        profile_limit_mib=self.config_data.get('profile_cache_limit_mib', 1024),
+                        total_cache_limit_mib=self.config_data.get('total_cache_limit_mib', 0))
         except Exception:
             pass
+
+    def _start_cache_prune(self):
+        self._cache_prune_job = None
+        threading.Thread(target=self._prune_cache_best_effort,
+                         name='cache-maintenance', daemon=True).start()
 
     @staticmethod
     def _format_cache_size(size):
@@ -426,7 +423,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.language = locale
         self.config_data['language'] = locale
         install_tk_translation(locale)
-        self.app_title = 'FLProg IDE 0.17.4'
+        self.app_title = APP_TITLE
 
         # Menu entries are generated from source strings, so rebuilding this small
         # frame gives every command its correct label without touching open tabs.
@@ -500,7 +497,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
     def set_project(self, path):
         path = Path(path).resolve()
         if path.suffix.lower() != ".ino":
-            return self.open_doc(path)
+            return bool(self.open_doc(path))
         if not self.ensure_idle():
             return False
         primary = path.parent / (path.parent.name + ".ino")
@@ -508,7 +505,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             message = translate_text("В папке должен быть основной скетч с тем же именем, что и папка:\n", self.language)
             messagebox.showerror("Arduino проект", message + str(primary), parent=self)
             return False
-        if self.project != path.parent:
+        switching = self.project != path.parent
+        lease = None
+        if switching:
             if not self.confirm_documents():
                 return False
             try:
@@ -516,10 +515,19 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             except (OSError, ValueError) as exc:
                 messagebox.showerror('Открытие проекта', str(exc), parent=self)
                 return False
-            for tab_id, doc in list(self.docs.items()):
+        # Open and validate the requested source before discarding any tabs.
+        doc = self.open_doc(path, project_context=path.parent)
+        if not doc:
+            if lease:
+                lease.close()
+            return False
+        if switching:
+            for tab_id, old_doc in list(self.docs.items()):
+                if old_doc is doc:
+                    continue
                 self.tabs.forget(tab_id)
-                doc.destroy()
-            self.docs.clear()
+                old_doc.destroy()
+                self.docs.pop(tab_id, None)
             self.cancel_auto()
             if self.workspace_lease:
                 self.workspace_lease.close()
@@ -534,7 +542,6 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.project_name.configure(text=self.project_display)
         self.title(self.project_display + " — " + self.app_title)
         self.refresh_project()
-        self.open_doc(path)
         self.persist()
         self.set_status("Проект: " + self.project_display + " — " + str(self.project))
         return True
@@ -561,7 +568,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             return
         self.set_project(path)
 
-    def open_doc(self, path, readonly=False):
+    def open_doc(self, path, readonly=False, project_context=None):
         path = Path(path).resolve()
         for doc in self.docs.values():
             if doc.path == path:
@@ -572,13 +579,14 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             if b"\x00" in raw or len(raw) > 4_000_000:
                 raise ValueError("Поддерживаются текстовые файлы размером до 4 МБ.")
             source = raw.decode("utf-8-sig").replace("\r\n", "\n")
-            readonly = readonly or not (self.project and contained(path, self.project))
+            containing_project = project_context if project_context is not None else self.project
+            readonly = readonly or not (containing_project and contained(path, containing_project))
             doc = CodeTab(self.tabs, path, source, self.doc_changed, self.cursor_changed, readonly)
             doc.disk_bytes, doc.bom = raw, raw.startswith(b"\xef\xbb\xbf")
             doc.newline_style = "\r\n" if b"\r\n" in raw else "\n"
         except (OSError, UnicodeError, ValueError) as exc:
             messagebox.showerror("Не удалось открыть файл", str(exc), parent=self)
-            return None
+            return False
         if str(self.welcome) in self.tabs.tabs():
             self.tabs.forget(self.welcome)
         self.docs[str(doc)] = doc
@@ -627,19 +635,40 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
     def save_doc(self, doc):
         if not doc.dirty or doc.readonly:
             return True
+        temporary = None
         try:
-            if doc.path.exists() and doc.path.read_bytes() != doc.disk_bytes:
+            disk_before = doc.path.read_bytes() if doc.path.exists() else None
+            if disk_before != doc.disk_bytes:
                 message = translate_text(
                     "Файл изменился в FLProg или другом редакторе.\nЗаменить его версией из этой вкладки?\n\n", self.language)
                 if not messagebox.askyesno("Файл изменён снаружи", message + str(doc.path), parent=self):
                     return False
             data = doc.content().replace("\n", doc.newline_style).encode("utf-8-sig" if doc.bom else "utf-8")
-            doc.path.write_bytes(data)
+            doc.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(prefix='.' + doc.path.name + '.',
+                                             suffix='.tmp', dir=str(doc.path.parent),
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            disk_now = doc.path.read_bytes() if doc.path.exists() else None
+            if disk_now != disk_before:
+                raise OSError('Файл изменился во время сохранения; исходная версия оставлена без изменений.')
+            os.replace(str(temporary), str(doc.path))
+            temporary = None
+            doc.disk_bytes = data
             doc.mark_saved()
             return True
         except OSError as exc:
             messagebox.showerror("Сохранение", str(exc), parent=self)
             return False
+        finally:
+            if temporary:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
     def save_current(self):
         doc = self.active_doc()
@@ -978,10 +1007,191 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         return True
 
     def show_board_info(self):
-        """Show the selected board's local profile; this does not query hardware."""
+        """Show the local board profile and read the explicitly selected MCU."""
         if not self.ensure_idle():
             return False
-        return self.open_firmware_manager()
+        initial_fqbn = str(self.config_data.get('fqbn', '') or '')
+        fqbn = initial_fqbn
+        try:
+            _base, _options = split_fqbn(fqbn)
+        except (TypeError, ValueError):
+            fqbn = ''
+        initial = {'fqbn': initial_fqbn}
+        if fqbn:
+            try:
+                base, _options = split_fqbn(fqbn)
+                initial.update({'name': self.board_labels.get(base) or self.board_name(),
+                                'platform': ':'.join(base.split(':')[:2]),
+                                'id': base.split(':')[-1]})
+            except (TypeError, ValueError):
+                pass
+        arch = fqbn.split(':')[1] if len(fqbn.split(':')) >= 3 else ''
+        try:
+            programmer = Path(ROOT) / 'tools/stm32cubeprogrammer/bin/STM32_Programmer_CLI.exe'
+            if not programmer.is_file():
+                programmer = None
+        except OSError:
+            programmer = None
+
+        def load_devices(selected_mode):
+            if selected_mode == 'SAM':
+                return discover_devices('sam', None)
+            if selected_mode in ('RP2040', 'RP2350'):
+                return [target for target in discover_bootsel_targets()
+                        if target.get('bootsel_family') == selected_mode]
+            if selected_mode == 'usb':
+                return discover_devices('usb', None)
+            selected_arch = {'ESP': 'esp32', 'AVR': 'avr', 'STM32': 'stm32'}.get(selected_mode, arch)
+            return discover_devices(selected_arch, programmer)
+
+        dialog = BoardInfoDialog(self, fqbn, self.language, profile=initial,
+                                 device_loader=load_devices)
+        self.board_info_dialog = dialog
+
+        def adapter_info(device):
+            return {key: device.get(key) for key in
+                    ('protocol', 'address', 'port', 'device', 'device_type', 'vid', 'pid',
+                     'serial', 'manufacturer', 'description') if device.get(key)}
+
+        def esptool_path(selected_mode):
+            vendor = 'esp8266' if selected_mode == 'ESP' and arch == 'esp8266' else 'esp32'
+            packages = resolve_path(ROOT, self.config_data.get('packages_dir', ''))
+            return resolve_esptool_path(ROOT, packages, vendor)
+
+        def bossac_path():
+            packages = resolve_path(ROOT, self.config_data.get('packages_dir', ''))
+            return packages / 'arduino' / 'tools' / 'bossac' / '1.6.1-arduino' / 'bossac.exe'
+
+        def local_profile():
+            settings = self.config_data
+            service = BoardService(settings['arduino_cli'], settings['cli_config'],
+                                   Path(self.work_root) / 'logs' / 'boards')
+            packages = resolve_path(ROOT, settings.get('packages_dir', ''))
+            sketchbook = resolve_path(ROOT, settings.get('sketchbook_dir', ''))
+            configuration = {'directories': {'data': str(packages.parent),
+                                             'user': str(sketchbook)}}
+            details = service.details(fqbn, configuration=configuration)
+            base, selected = split_fqbn(details['fqbn'])
+            vendor, architecture, board = base.split(':')
+            details['id'] = board
+            platform = service._installed_platform(vendor, architecture, configuration)
+            details['platform'] = (platform.get('name') if platform else None) or {
+                'esp32': 'ESP32', 'esp8266': 'ESP8266', 'stm32': 'STM32',
+                'avr': 'AVR', 'megaavr': 'megaAVR', 'rp2040': 'RP2040'
+            }.get(architecture.casefold(), architecture)
+            props = {}
+            if platform:
+                for filename in ('boards.txt', 'boards.local.txt'):
+                    source = platform['folder'] / filename
+                    if source.is_file():
+                        for line in source.read_text(encoding='utf-8-sig').splitlines():
+                            if line.startswith(board + '.') and '=' in line:
+                                key, value = line.split('=', 1)
+                                props[key[len(board) + 1:]] = value.strip()
+            menus = {}
+            for key in props:
+                parts = key.split('.')
+                if len(parts) == 3 and parts[0] == 'menu':
+                    menus.setdefault(parts[1], []).append(parts[2])
+            properties = {key: value for key, value in props.items() if not key.startswith('menu.')}
+            for menu, choices in menus.items():
+                choice = selected.get(menu, choices[0])
+                if choice not in choices:
+                    raise ValueError('Неизвестный параметр платы %s=%s' % (menu, choice))
+                prefix = 'menu.%s.%s.' % (menu, choice)
+                properties.update({key[len(prefix):]: value for key, value in props.items()
+                                   if key.startswith(prefix)})
+            details['mcu'] = properties.get('build.mcu') or properties.get('build.chip')
+            details['flash_size'] = properties.get('build.flash_size')
+            details['ram_size'] = properties.get('upload.maximum_data_size')
+            details['board_properties'] = properties
+            details['fqbn'] = details.get('fqbn') or fqbn
+            return details, properties, platform
+
+        def read_device(key, selected_mode):
+            if self.busy or self.hardware_busy or self.service.running:
+                raise ValueError(translate_text('Дождитесь завершения текущей операции', self.language))
+            if str(self.config_data.get('fqbn') or '') != initial_fqbn:
+                raise ValueError(translate_text('Выбранная плата изменилась. Закройте окно и откройте его снова.', self.language))
+            if selected_mode in ('RP2040', 'RP2350'):
+                current_bootsel = discover_bootsel_targets()
+                device = resolve_current_device(current_bootsel, key)
+                report = probe_bootsel(device)
+                report['adapter'] = adapter_info(device)
+                return report
+            if selected_mode == 'SAM':
+                try:
+                    base, _options = split_fqbn(initial_fqbn)
+                except (TypeError, ValueError):
+                    base = ''
+                board_id = base.split(':')[-1].casefold() if base else ''
+                if base.split(':')[:2] != ['arduino', 'sam'] or board_id not in (
+                        'arduino_due_x', 'arduino_due_x_dbg'):
+                    raise ValueError('SAM-BA чтение включено только для Arduino Due arduino:sam:arduino_due_x и arduino_due_x_dbg.')
+                current_sam = discover_devices('sam', None)
+                device = resolve_current_device(current_sam, key)
+                if device.get('protocol') != 'serial':
+                    raise ValueError('Для SAM-BA требуется явный serial COM-порт.')
+                target = {'protocol': 'serial', 'address': device['address']}
+                with UploadPortLock(Path(self.service.log_dir).parent / 'upload-locks', target):
+                    tool = bossac_path()
+                    report = probe_sam(device['address'], tool)
+                    report['adapter'] = adapter_info(device)
+                    return report
+            active_arch = {'ESP': 'esp32', 'AVR': 'avr', 'STM32': 'stm32'}.get(selected_mode, arch)
+            current = discover_devices(active_arch, programmer)
+            device = resolve_current_device(current, key)
+            protocol = device.get('protocol', 'serial')
+            if protocol == 'serial':
+                target = {'protocol': 'serial', 'address': device['address']}
+            elif protocol == 'stm32_uart':
+                target = {'protocol': protocol, 'address': device['address'], 'speed': 115200}
+            elif protocol == 'stm32_swd':
+                target = {'protocol': protocol, 'address': device['address'],
+                          'frequency': 1800, 'connect_mode': 'HOTPLUG'}
+            elif protocol == 'stm32_dfu':
+                target = {'protocol': protocol, 'address': device['address']}
+            else:
+                raise ValueError('Этот тип подключения не поддерживается для чтения сведений.')
+            with UploadPortLock(Path(self.service.log_dir).parent / 'upload-locks', target):
+                if selected_mode == 'ESP' and protocol == 'serial':
+                    tool = esptool_path(selected_mode)
+                    report = probe_esp(device['address'], tool)
+                    report['adapter'] = adapter_info(device)
+                    return report
+                if selected_mode == 'STM32' and protocol.startswith('stm32_'):
+                    if not programmer:
+                        raise ValueError('Не найден STM32CubeProgrammer.')
+                    report = probe_stm32(target, device, programmer)
+                    report['adapter'] = adapter_info(device)
+                    return report
+                if selected_mode == 'AVR' and protocol == 'serial':
+                    if len(initial_fqbn.split(':')) < 3 or initial_fqbn.split(':')[1].casefold() not in ('avr', 'megaavr'):
+                        raise ValueError('Для чтения AVR выберите профиль платы AVR в меню «Платы».')
+                    _profile, properties, platform = local_profile()
+                    part = properties.get('build.mcu')
+                    programmer_id = properties.get('upload.protocol') or properties.get('upload.tool')
+                    baud = properties.get('upload.speed')
+                    if not part or programmer_id not in ('arduino', 'wiring', 'stk500v1') or not baud:
+                        raise ValueError('Профиль AVR не задаёт поддерживаемый serial bootloader, MCU и скорость.')
+                    packages = resolve_path(ROOT, self.config_data.get('packages_dir', ''))
+                    tool_root = packages.parent / 'packages' / split_fqbn(initial_fqbn)[0].split(':')[0] / 'tools' / 'avrdude'
+                    candidates = sorted(tool_root.glob('*/bin/avrdude.exe'),
+                                        key=lambda path: version_key(path.parents[1].name))
+                    if not candidates:
+                        raise ValueError('Не найден штатный avrdude для AVR.')
+                    avrdude = candidates[-1]
+                    config = avrdude.parent.parent / 'etc' / 'avrdude.conf'
+                    report = probe_avr(device['address'], avrdude, config, part,
+                                        programmer=programmer_id, baud=baud)
+                    report['adapter'] = adapter_info(device)
+                    return report
+                raise ValueError('Для этой архитектуры чтение контроллера пока не поддерживается.')
+
+        dialog.on_probe = read_device
+        dialog._selection_changed()
+        dialog.load_profile(lambda: local_profile()[0])
+        return dialog
 
     def show_main_ino(self):
         if not self.ensure_idle():
@@ -1000,6 +1210,8 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
     def archive_project(self):
         if not self.ensure_idle():
             return False
+        if self._archive_job is not None:
+            return False
         project = Path(self.project) if self.project else None
         if not project or not project.is_dir():
             self.set_status('Откройте проект для создания ZIP-архива')
@@ -1012,37 +1224,130 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         destination = Path(chosen).resolve()
         if destination.suffix.casefold() != '.zip':
             destination = destination.with_suffix('.zip')
+        try:
+            expected_destination = destination_signature(destination)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Архив проекта', str(exc), parent=self)
+            return False
         if contained(destination, project):
             messagebox.showerror('Архив проекта', 'ZIP-архив нужно сохранить вне папки проекта.', parent=self)
             return False
         if destination.exists():
-            messagebox.showerror('Архив проекта', 'Этот файл уже существует. Выберите новое имя архива.', parent=self)
-            return False
+            if not destination.is_file():
+                messagebox.showerror('Архив проекта', 'Путь назначения не является файлом.', parent=self)
+                return False
+            if not messagebox.askyesno('Архив проекта',
+                    'Заменить существующий архив? Он останется без изменений, если создание нового архива не завершится.',
+                    parent=self):
+                return False
         if not self.save_all():
             self.set_status('Архивация отменена: сначала сохраните все изменения скетча')
             return False
-        created = False
-        try:
-            files, empty_dirs = _project_archive_entries(project)
-            expected = _project_archive_snapshot(project)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(destination, mode='x', compression=zipfile.ZIP_DEFLATED) as archive:
-                created = True
-                for directory in empty_dirs:
-                    archive.writestr((Path(project.name) / directory.relative_to(project)).as_posix() + '/', '')
-                for source in files:
-                    archive.write(source, (Path(project.name) / source.relative_to(project)).as_posix())
-            if _project_archive_snapshot(project) != expected:
-                raise OSError('Скетч изменился во время архивации; ZIP удалён.')
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            if created:
-                try:
-                    destination.unlink()
-                except OSError:
-                    pass
-            messagebox.showerror('Архив проекта', str(exc), parent=self)
-            return False
-        self.set_status('ZIP-архив скетча создан: %s' % destination)
+        dialog = tk.Toplevel(self)
+        dialog.title(_local_message(self.language, 'Архивация проекта', 'Archive project'))
+        dialog.configure(bg=PANEL)
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        stage_var = tk.StringVar(value=_local_message(self.language, 'Подготовка архива…', 'Preparing archive…'))
+        self.label(dialog, textvariable=stage_var, font=FONT_SMALL, fg=FG).pack(
+            padx=20, pady=(20, 8), anchor='w')
+        progressbar = ttk.Progressbar(dialog, mode='determinate', length=420, maximum=100)
+        progressbar.pack(padx=20, pady=4, fill='x')
+        cancel_btn = ttk.Button(dialog, text=_local_message(self.language, 'Отмена', 'Cancel'))
+        cancel_btn.pack(padx=20, pady=(8, 18), anchor='e')
+        center_dialog(dialog, self)
+        events = queue.Queue()
+        cancel_event = threading.Event()
+        job = {'dialog': dialog, 'events': events, 'cancel': cancel_event,
+               'cancel_btn': cancel_btn, 'stage_var': stage_var,
+               'progressbar': progressbar, 'project': project,
+               'destination': destination, 'cancel_requested': False}
+        self._archive_job = job
+
+        def cancel_archive():
+            if cancel_event.is_set():
+                return
+            cancel_event.set()
+            job['cancel_requested'] = True
+            cancel_btn.configure(state='disabled')
+            stage_var.set(_local_message(self.language, 'Отмена после завершения текущего шага…',
+                                         'Cancelling after the current step…'))
+
+        cancel_btn.configure(command=cancel_archive)
+        dialog.protocol('WM_DELETE_WINDOW', cancel_archive)
+
+        def archive_worker():
+            try:
+                last_progress = [0.0, None]
+                def report_progress(stage, done, total):
+                    now = time.monotonic()
+                    if stage != last_progress[1] or total <= 0 or done >= total or now - last_progress[0] >= 0.15:
+                        events.put(('progress', stage, done, total))
+                        last_progress[:] = [now, stage]
+                result = create_project_archive(project, destination,
+                    cancel_event=cancel_event,
+                    progress=report_progress, expected_destination=expected_destination)
+                events.put(('done', result))
+            except ArchiveCancelled as exc:
+                events.put(('cancelled', str(exc)))
+            except Exception as exc:
+                events.put(('error', str(exc)))
+
+        archive_thread = threading.Thread(target=archive_worker, name='project-archive', daemon=True)
+        job['thread'] = archive_thread
+        archive_thread.start()
+
+        def poll_archive():
+            if self._archive_job is not job:
+                return
+            finished = None
+            try:
+                while True:
+                    item = events.get_nowait()
+                    if item[0] == 'progress':
+                        _kind, stage, done, total = item
+                        stage_text = {
+                            'Подготовка снимка': _local_message(self.language, 'Подготовка снимка', 'Scanning project'),
+                            'Запись ZIP': _local_message(self.language, 'Запись ZIP', 'Writing ZIP'),
+                            'Проверка ZIP': _local_message(self.language, 'Проверка ZIP', 'Verifying ZIP'),
+                            'Проверка изменений проекта': _local_message(
+                                self.language, 'Проверка изменений проекта', 'Checking project changes'),
+                        }.get(stage, stage)
+                        stage_var.set(stage_text)
+                        progressbar.configure(maximum=max(1, total), value=min(done, max(1, total)))
+                    else:
+                        finished = item
+            except queue.Empty:
+                pass
+            if finished is None:
+                self.after(75, poll_archive)
+                return
+            self._archive_job = None
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except tk.TclError:
+                pass
+            if finished[0] == 'done':
+                result = finished[1]
+                omitted = result.get('omitted') or []
+                omitted_text = (' Пропущены служебные папки в корне: ' +
+                                ', '.join(sorted(path.name for path in omitted)) + '.'
+                                if omitted else '')
+                self.set_status('ZIP-архив скетча создан: %s%s' % (destination, omitted_text))
+            elif finished[0] == 'cancelled':
+                self.set_status(_local_message(self.language,
+                    'Создание ZIP-архива отменено; прежний архив сохранён.',
+                    'ZIP creation cancelled; the previous archive was preserved.'))
+            else:
+                messagebox.showerror(_local_message(self.language, 'Архив проекта', 'Project archive'),
+                    _local_message(self.language, 'Не удалось создать архив: ', 'Could not create archive: ') +
+                    finished[1], parent=self)
+            if self._close_after_background:
+                self._close_after_background = False
+                self.after(0, self.close_app)
+
+        self.after(75, poll_archive)
         return True
 
     def save_as_project(self):
@@ -1132,46 +1437,96 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         return True
 
     def append_output(self, line, tag=""):
+        self.append_output_batch([(line, tag)])
+
+    def append_output_batch(self, lines):
+        if not lines:
+            return
         self.output.configure(state="normal")
-        self.output.insert("end", line, tag)
+        previous_tag = None
+        batch = []
+        for line, tag in lines:
+            if len(line) > 8192:
+                newline = '\n' if line.endswith('\n') else ''
+                content = line[:-1] if newline else line
+                line = '\n'.join(content[index:index + 8192]
+                                 for index in range(0, len(content), 8192)) + newline
+            if batch and tag != previous_tag:
+                self.output.insert("end", ''.join(batch), previous_tag or '')
+                batch = []
+            batch.append(line)
+            previous_tag = tag
+        if batch:
+            self.output.insert("end", ''.join(batch), previous_tag or '')
+        try:
+            count = int(self.output.count('1.0', 'end-1c', 'chars')[0])
+            if count > 600000:
+                self.output.delete('1.0', '1.0 + %d chars' % (count - 450000))
+        except (tk.TclError, TypeError, IndexError):
+            pass
         self.output.configure(state="disabled")
         self.output.see("end")
 
-    def process_line(self, line):
+    def process_line(self, line, output_batch=None):
         issue = diagnostic(line)
         tag = "error" if issue and "error" in issue["level"] else ""
         if "Время сборки" in line or 'Время прошивки' in line:
             tag = "accent" if "УСПЕШНО" in line else "error"
-        self.append_output(line, tag)
+        if output_batch is None:
+            self.append_output(line, tag)
+        else:
+            output_batch.append((line, tag))
         if issue:
-            item = self.issues.insert("", "end", values=(Path(issue["path"]).name + ":" + str(issue["line"]), issue["level"] + ": " + issue["message"]))
+            message = str(issue.get('message', ''))[:1200]
+            item = self.issues.insert("", "end", values=(
+                Path(issue["path"]).name + ":" + str(issue["line"]),
+                issue["level"] + ": " + message))
             self.diagnostics[item] = issue
+            children = self.issues.get_children()
+            if len(children) > 1000:
+                for old_item in children[:-1000]:
+                    self.diagnostics.pop(old_item, None)
+                    self.issues.delete(old_item)
             self.output_tabs.tab(1, text="Проблемы · %d" % len(self.diagnostics))
-        flash, ram = re.search(r"Sketch uses.*?\((\d+)%\)", line), re.search(r"Global variables use.*?\((\d+)%\)", line)
+        flash = re.search(r"(?:Sketch uses|Скетч использует).*?\((\d+)%\)", line, re.I)
+        ram = re.search(r"(?:Global variables use|Глобальные переменные используют).*?\((\d+)%\)",
+                        line, re.I)
         if flash:
             self.memory["Flash"] = flash.group(1)
         if ram:
             self.memory["RAM"] = ram.group(1)
         if flash or ram:
-            self.memory_label.configure(text="   ·   ".join("%s %s%%" % pair for pair in self.memory.items()))
+            labels = {'Flash': translate_text('Использование Flash: %s%%', self.language),
+                      'RAM': translate_text('Использование ОЗУ: %s%%', self.language)}
+            self.memory_label.configure(text="   ·   ".join(labels[key] % value
+                                                           for key, value in self.memory.items()))
 
     def poll(self):
+        output_batch = []
+        def flush_output():
+            if output_batch:
+                self.append_output_batch(output_batch)
+                output_batch[:] = []
         for _ in range(250):
             try:
                 event, payload = self.events.get_nowait()
             except queue.Empty:
                 break
             if event == "output":
-                self.process_line(payload)
+                self.process_line(payload, output_batch)
             elif event == 'stage':
+                flush_output()
                 self.build_status.configure(text='●  ' + payload, fg=ACCENT)
                 self.set_status(payload)
             elif event == 'cancellable':
+                flush_output()
                 if self.busy and hasattr(self, 'cancel_btn'):
                     self.cancel_btn.configure(state='normal' if payload else 'disabled')
                     self.update_menu_states()
             elif event == "done":
+                flush_output()
                 self.finish_build(payload)
+        flush_output()
         if self.busy and self.started:
             self.timer_label.configure(text="Время  " + duration(time.perf_counter()-self.started))
         self.poll_job = self.after(80, self.poll)
@@ -1303,6 +1658,31 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         if doc:
             doc.navigate("%d.%d" % (issue["line"], issue["column"]-1))
 
+    def _report_cache_clear_result(self, result, dialog):
+        bytes_removed = int(result.get('bytes_removed', 0)) if isinstance(result, dict) else 0
+        freed_text = self._format_cache_size(bytes_removed)
+        if isinstance(result, dict) and not result.get('ok', True):
+            errors = result.get('errors') or []
+            first_error = errors[0] if isinstance(errors, (list, tuple)) and errors else None
+            if isinstance(first_error, dict):
+                reason = first_error.get('error') or first_error.get('message')
+            else:
+                reason = first_error
+            reason = str(reason).splitlines()[0].strip() if reason else ''
+            if reason.startswith('Traceback'):
+                reason = ''
+            reason = reason[:300] or translate_text('Причина не указана.', self.language)
+            result_message = ('Удалена только часть кэша. Освобождено: %s\nПричина: %s'
+                              if bytes_removed > 0 else
+                              'Очистка не выполнена. Освобождено: %s\nПричина: %s')
+            messagebox.showerror(translate_text('Кэш сборки', self.language),
+                translate_text(result_message, self.language) % (freed_text, reason), parent=dialog)
+            return False
+        success_text = translate_text('Кэш очищен. Освобождено: %s', self.language) % freed_text
+        self.set_status(success_text)
+        messagebox.showinfo(translate_text('Кэш сборки', self.language), success_text, parent=dialog)
+        return True
+
     def settings_dialog(self):
         if not self.ensure_idle():
             return
@@ -1402,29 +1782,95 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.label(build_page, 'Кэш сборки', font=FONT_HEADING).grid(row=8, column=0, columnspan=2, sticky='w', pady=(18, 6))
         cache_size_var = tk.StringVar(value=translate_text('Размер: неизвестен', self.language))
         cache_bytes = [None]
+        cache_results = queue.Queue()
+        cache_state = {'active': True, 'running': False, 'pending': False, 'job': None}
         def refresh_cache_size():
             if inspect_cache is None:
                 cache_bytes[0] = None
                 cache_size_var.set(translate_text('Размер: недоступен', self.language))
                 return
+            if not cache_state['active']:
+                return
+            if cache_state['running']:
+                cache_state['pending'] = True
+                return
+            cache_state['running'] = True
+            def worker():
+                try:
+                    details = inspect_cache(self.work_root)
+                    if not details.get('ok', True):
+                        raise OSError('Не удалось прочитать размеры всех кэшей.')
+                    caches = details.get('caches', {})
+                    sizes = {name: int((caches.get(name) or {}).get('bytes', 0) or 0)
+                             for name in ('shared_inputs', 'compiler')}
+                    cache_results.put(('ok', sizes))
+                except Exception:
+                    cache_results.put(('error', None))
+            threading.Thread(target=worker, name='cache-size-inspection', daemon=True).start()
+        def poll_cache_size():
+            if not cache_state['active'] or not dialog.winfo_exists():
+                return
             try:
-                details = inspect_cache(self.work_root)
-                total_bytes = details.get('total_bytes')
-                if total_bytes is None:
-                    total_bytes = sum(int(item.get('bytes', 0) or 0)
-                                      for item in details.get('caches', {}).values())
-                cache_bytes[0] = total_bytes
+                result, value = cache_results.get_nowait()
+            except queue.Empty:
+                cache_state['job'] = dialog.after(80, poll_cache_size)
+                return
+            cache_state['running'] = False
+            if result == 'ok':
+                cache_bytes[0] = sum(value.values())
+                profiles_size = self._format_cache_size(value.get('shared_inputs', 0))
+                compiler_size = self._format_cache_size(value.get('compiler', 0))
                 cache_size_var.set(translate_text('Общий размер кэшей: %s', self.language) %
-                                   self._format_cache_size(total_bytes))
-            except Exception:
+                                   self._format_cache_size(cache_bytes[0]) +
+                                   translate_text(' (профили скетчей: %s; компилятор: %s)', self.language) %
+                                   (profiles_size, compiler_size))
+            else:
                 cache_bytes[0] = None
                 cache_size_var.set(translate_text('Размер: недоступен', self.language))
+            if cache_state['pending']:
+                cache_state['pending'] = False
+                cache_state['job'] = dialog.after(0, refresh_cache_size)
+            elif not cache_results.empty():
+                cache_state['job'] = dialog.after(0, poll_cache_size)
+        def cache_dialog_destroyed(event):
+            if event.widget is not dialog:
+                return
+            cache_state['active'] = False
+            if cache_state['job']:
+                try:
+                    dialog.after_cancel(cache_state['job'])
+                except tk.TclError:
+                    pass
         self.label(build_page, textvariable=cache_size_var, font=FONT_SMALL, fg=MUTED).grid(
             row=9, column=0, columnspan=2, sticky='w', pady=(0, 4))
-        self.label(build_page, 'Старые профили и брошенные временные папки удаляются автоматически. Большой кэш компилятора сохраняется для ускорения сборки, пока вы явно не очистите его.',
+        self.label(build_page, _local_message(self.language,
+            'Старые профили и брошенные временные папки удаляются автоматически. Общий лимит компилятора выключен (0) по умолчанию; при включении первыми удаляются давно не использовавшиеся объекты, по три последних каждого типа сохраняются.',
+            'Old profiles and abandoned temporary folders are removed automatically. The compiler cache limit is off (0) by default; when enabled, least recently used objects are removed first, keeping the three newest of each type.'),
                    wraplength=610, justify='left', font=FONT_SMALL, fg=MUTED).grid(
                        row=10, column=0, columnspan=2, sticky='w', pady=(0, 8))
+        cache_limit_var = tk.StringVar(value=str(self.config_data.get('profile_cache_limit_mib', 1024)))
+        cache_clear_state = {'active': False, 'button': None}
+        def close_settings_dialog():
+            if cache_clear_state['active']:
+                messagebox.showinfo(translate_text('Кэш сборки', self.language),
+                    _local_message(self.language, 'Дождитесь завершения очистки кэша.',
+                                   'Wait for cache clearing to finish.'), parent=dialog)
+                return
+            dialog.destroy()
+        dialog.protocol('WM_DELETE_WINDOW', close_settings_dialog)
+        self.label(build_page, 'Лимит кэша проектов, МиБ', font=FONT_SMALL, fg=MUTED).grid(
+            row=11, column=0, sticky='w', pady=(2, 6))
+        ttk.Spinbox(build_page, from_=64, to=65536, increment=64,
+                    textvariable=cache_limit_var, width=10).grid(row=11, column=1, sticky='w')
+        total_cache_limit_var = tk.StringVar(value=str(self.config_data.get('total_cache_limit_mib', 0)))
+        self.label(build_page, _local_message(self.language,
+            'Общий лимит кэша, МиБ (0 — выкл.)', 'Total cache limit, MiB (0 disables)'),
+            font=FONT_SMALL, fg=MUTED).grid(row=12, column=0, sticky='w', pady=(2, 6))
+        ttk.Spinbox(build_page, from_=0, to=65536, increment=64,
+                    textvariable=total_cache_limit_var, width=10).grid(row=12, column=1, sticky='w')
         def clear_build_cache():
+            if cache_clear_state['active'] or self._cache_clear_active:
+                return
             if self.busy or self.hardware_busy:
                 messagebox.showwarning(translate_text('Кэш сборки', self.language),
                                        translate_text('Очистка недоступна во время сборки или операции с пакетами.', self.language),
@@ -1441,40 +1887,53 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 self.language) % measured_size
             if not messagebox.askyesno(translate_text('Очистить кэш сборки', self.language), prompt, parent=dialog):
                 return
-            try:
-                result = clear_cache(self.work_root)
-                refresh_cache_size()
-                bytes_removed = int(result.get('bytes_removed', 0)) if isinstance(result, dict) else 0
-                freed_text = self._format_cache_size(bytes_removed)
-                if isinstance(result, dict) and not result.get('ok', True):
-                    errors = result.get('errors') or []
-                    first_error = errors[0] if isinstance(errors, (list, tuple)) and errors else None
-                    if isinstance(first_error, dict):
-                        reason = first_error.get('error') or first_error.get('message')
-                    else:
-                        reason = first_error
-                    reason = str(reason).splitlines()[0].strip() if reason else ''
-                    if reason.startswith('Traceback'):
-                        reason = ''
-                    reason = reason[:300] or translate_text('Причина не указана.', self.language)
-                    result_message = ('Удалена только часть кэша. Освобождено: %s\nПричина: %s'
-                                      if bytes_removed > 0 else
-                                      'Очистка не выполнена. Освобождено: %s\nПричина: %s')
-                    messagebox.showerror(
-                        translate_text('Кэш сборки', self.language),
-                        translate_text(result_message, self.language) % (freed_text, reason),
-                        parent=dialog)
+            self._cache_clear_active = True
+            cache_clear_state['active'] = True
+            cache_clear_btn.configure(state='disabled')
+            cache_events = queue.Queue()
+
+            def clear_worker():
+                try:
+                    cache_events.put(('done', clear_cache(self.work_root)))
+                except Exception as exc:
+                    cache_events.put(('error', str(exc)))
+
+            threading.Thread(target=clear_worker, name='manual-cache-clear', daemon=True).start()
+
+            def poll_clear():
+                try:
+                    kind, result = cache_events.get_nowait()
+                except queue.Empty:
+                    if self.winfo_exists():
+                        self.after(80, poll_clear)
                     return
-                success_text = translate_text('Кэш очищен. Освобождено: %s', self.language) % freed_text
-                self.set_status(success_text)
-                messagebox.showinfo(translate_text('Кэш сборки', self.language), success_text, parent=dialog)
-            except Exception as exc:
-                message = translate_text('Не удалось очистить кэш: %s', self.language) % str(exc)
-                messagebox.showerror(translate_text('Кэш сборки', self.language), message, parent=dialog)
+                cache_clear_state['active'] = False
+                self._cache_clear_active = False
+                dialog_exists = bool(dialog.winfo_exists())
+                if dialog_exists:
+                    cache_clear_btn.configure(state='normal' if clear_cache is not None else 'disabled')
+                if not dialog_exists:
+                    if self._close_after_background:
+                        self._close_after_background = False
+                        self.after(0, self.close_app)
+                    return
+                refresh_cache_size()
+                if kind == 'error':
+                    message = translate_text('Не удалось очистить кэш: %s', self.language) % result
+                    messagebox.showerror(translate_text('Кэш сборки', self.language), message, parent=dialog)
+                else:
+                    self._report_cache_clear_result(result, dialog)
+                if self._close_after_background:
+                    self._close_after_background = False
+                    self.after(0, self.close_app)
+
+            self.after(80, poll_clear)
+
         cache_clear_btn = ttk.Button(build_page, text='Очистить кэш сборки', command=clear_build_cache,
                                      state='normal' if clear_cache is not None else 'disabled')
-        cache_clear_btn.grid(row=11, column=0, sticky='w')
-        refresh_cache_size()
+        cache_clear_state['button'] = cache_clear_btn
+        cache_clear_btn.grid(row=13, column=0, sticky='w')
+        dialog.bind('<Destroy>', cache_dialog_destroyed, add='+')
         self.label(appearance_page, 'Оформление FLProg IDE', font=FONT_HEADING).grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 16))
         self.label(appearance_page, 'Язык интерфейса', font=FONT_SMALL, fg=MUTED).grid(row=1, column=0, sticky='w', pady=6)
         language_labels = {code: translate_text(label, self.language)
@@ -1514,10 +1973,21 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.label(paths_page, 'Рабочие данные, проекты, журналы, кэш и временные файлы: %s\nВ папке интеграции bin — start.bat, preferences.txt или preferenses.txt.\nПути применяются после сохранения. Относительные пути считаются от папки приложения.' % self.work_root,
                    justify='left', wraplength=610, font=FONT_SMALL, fg=MUTED).grid(row=13, column=0, columnspan=2, sticky='w', pady=(16, 0))
         def commit():
+            if cache_clear_state['active']:
+                close_settings_dialog()
+                return
             try:
                 jobs = int(values["jobs"].get())
                 if not 0 <= jobs <= 256:
                     raise ValueError("Число процессов должно быть от 0 до 256.")
+                profile_cache_limit_mib = int(cache_limit_var.get())
+                if not 64 <= profile_cache_limit_mib <= 65536:
+                    raise ValueError('Лимит кэша проектов должен быть от 64 до 65536 МиБ.')
+                total_cache_limit_mib = int(total_cache_limit_var.get())
+                if total_cache_limit_mib != 0 and not 64 <= total_cache_limit_mib <= 65536:
+                    raise ValueError(_local_message(self.language,
+                        'Общий лимит кэша должен быть 0 или от 64 до 65536 МиБ.',
+                        'Total cache limit must be 0 or between 64 and 65536 MiB.'))
                 fill_flprog_paths()
                 updated = _save_dialog_paths_and_appearance(
                     ROOT, self.config_data, current_paths,
@@ -1530,18 +2000,29 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             self.config_data.update(updated)
             self.config_data['jobs'] = jobs
             self.config_data["auto_build"] = auto.get()
+            self.config_data['profile_cache_limit_mib'] = profile_cache_limit_mib
+            self.config_data['total_cache_limit_mib'] = total_cache_limit_mib
             selected_language = language_codes[interface_language.get()]
-            language_temp = self.language_config_path.with_name(self.language_config_path.name + '.tmp')
+            self.config_data['language'] = selected_language
+            language_temp = None
             try:
                 self.language_config_path.parent.mkdir(parents=True, exist_ok=True)
-                language_temp.write_text(json.dumps({'schema_version': 1, 'language': selected_language},
-                                                    ensure_ascii=False, indent=2), encoding='utf-8')
+                with tempfile.NamedTemporaryFile(prefix=self.language_config_path.name + '.',
+                        suffix='.tmp', dir=str(self.language_config_path.parent), delete=False,
+                        mode='w', encoding='utf-8', newline='') as stream:
+                    language_temp = Path(stream.name)
+                    stream.write(json.dumps({'schema_version': 1, 'language': selected_language},
+                                            ensure_ascii=False, indent=2))
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 os.replace(str(language_temp), str(self.language_config_path))
+                language_temp = None
             except OSError as exc:
-                try:
-                    language_temp.unlink()
-                except OSError:
-                    pass
+                if language_temp:
+                    try:
+                        language_temp.unlink()
+                    except OSError:
+                        pass
                 message = translate_text('Не удалось сохранить язык интерфейса: ', self.language)
                 messagebox.showerror('Настройки', message + str(exc), parent=dialog)
                 return
@@ -1549,17 +2030,23 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             self._board_service_key = None
             self.board_var.set(self.board_name())
             self.update_side_info()
-            self.persist()
+            if not self.persist():
+                messagebox.showerror('Настройки',
+                    translate_text('Настройки не сохранены. Исправьте ошибку записи и повторите попытку.', self.language),
+                    parent=dialog)
+                return
             self.refresh_libraries()
             self.set_status('Настройки и пути к ядрам и библиотекам сохранены')
             dialog.destroy()
         ttk.Button(footer, text="Сохранить настройки", style="Accent.TButton", command=commit).pack(side="right")
-        ttk.Button(footer, text="Отмена", command=dialog.destroy).pack(side="right", padx=(0, CONTROL_GAP))
-        dialog.bind('<Escape>', lambda e: dialog.destroy())
+        ttk.Button(footer, text="Отмена", command=close_settings_dialog).pack(side="right", padx=(0, CONTROL_GAP))
+        dialog.bind('<Escape>', lambda e: close_settings_dialog())
         self.install_shortcuts(dialog)
         center_dialog(dialog, self)
         dialog.deiconify()
         dialog.grab_set()
+        dialog.after_idle(refresh_cache_size)
+        dialog.after_idle(poll_cache_size)
 
 
     def _register_window_group(self, event):
@@ -1582,6 +2069,14 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.close_app()
 
     def close_app(self):
+        if self._archive_job is not None or self._cache_clear_active:
+            self._close_after_background = True
+            if self._archive_job is not None:
+                self._archive_job['cancel'].set()
+                self.set_status('Отмена архивации перед закрытием; дождитесь завершения очистки временного файла.')
+            else:
+                self.set_status('Дождитесь завершения очистки кэша перед закрытием редактора')
+            return
         if self.hardware_busy:
             self.set_status('Дождитесь завершения операции с пакетами перед закрытием')
             return
@@ -1597,6 +2092,18 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.cancel_chord()
         self.cancel_auto()
         self.after_cancel(self.poll_job)
+        if getattr(self, '_lift_job', None):
+            try:
+                self.after_cancel(self._lift_job)
+            except tk.TclError:
+                pass
+            self._lift_job = None
+        if self._cache_prune_job:
+            try:
+                self.after_cancel(self._cache_prune_job)
+            except tk.TclError:
+                pass
+            self._cache_prune_job = None
         self.destroy()
         if self.workspace_lease:
             self.workspace_lease.close()
@@ -1618,11 +2125,22 @@ if __name__ == "__main__":
     parser.add_argument('--fqbn', help='Board identifier including its options')
     parser.add_argument('--compile', action='store_true', help='Compile the explicitly supplied project on opening')
     parser.add_argument('--flprog-menu', action='store_true', help='Acknowledge a generated FLProg project')
+    parser.add_argument('--launch-request-id', help='Unique FLProg launch request identifier')
+    parser.add_argument('--launch-result', type=Path, help='Expected absolute JSON acknowledgement path')
     args = parser.parse_args()
     if args.compile and not args.project:
         parser.error('--compile requires --project')
     if args.flprog_menu and not args.project:
         parser.error('--flprog-menu requires --project')
+    if bool(args.launch_request_id) != bool(args.launch_result):
+        parser.error('--launch-request-id and --launch-result must be supplied together')
+    if args.launch_result:
+        try:
+            if not args.project or not args.launch_result.is_absolute():
+                raise ValueError('Launch acknowledgement requires --project and an absolute --launch-result.')
+            args.launch_result = validate_launch_request(ROOT, args.launch_request_id, args.launch_result)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.project:
         try:
             args.project = sketch_path(args.project)
@@ -1640,22 +2158,74 @@ if __name__ == "__main__":
     if opened and args.fqbn:
         base, _ = split_fqbn(args.fqbn)
         studio.apply_board_profile(args.fqbn, studio.board_labels.get(base, base))
+    transfer = None
     if opened and args.flprog_menu:
         try:
-            transfer = acknowledge_transfer(studio.work_root, studio.project)
+            if args.launch_result:
+                transfer = validate_transfer(studio.work_root, studio.project)
+            else:
+                transfer = acknowledge_transfer(studio.work_root, studio.project)
             profile = transfer.get('compilation') or {}
-            if profile.get('fqbn') == transfer.get('fqbn'):
-                studio.apply_board_profile(profile['fqbn'], profile['board_name'])
+            if profile.get('fqbn') == transfer.get('fqbn') and profile.get('fqbn') != studio.config_data.get('fqbn'):
+                studio.apply_board_profile(profile['fqbn'], profile.get('board_name') or profile['fqbn'])
             if transfer.get('rt_hw_headers_formatted'):
                 studio.append_output('При импорте нормализованы только заголовки плат RT_HW; остальной C++ код не менялся.\n', 'muted')
             studio.config_data.setdefault('project_build_options', {})[str(studio.project.resolve()).casefold()] = {
                 'warnings': profile.get('warnings', 'default'), 'verbose': profile.get('verbose', False)}
             studio.transfer_keep = transfer.get('keep_generated_projects', 10)
-            studio.persist()
-            cleanup_transfers(studio.work_root, keep=studio.transfer_keep, current=studio.project)
+            if not studio.persist():
+                opened = False
+            elif not args.launch_result:
+                cleanup_transfers(studio.work_root, keep=studio.transfer_keep, current=studio.project)
         except (OSError, ValueError, KeyError) as exc:
             opened = False
             messagebox.showerror('Передача из FLProg', str(exc), parent=studio)
+    if opened and args.launch_result and not studio.persist():
+        opened = False
+    if args.launch_result:
+        result_status = 'opened' if opened and studio.main_file and Path(studio.main_file).resolve() == args.project else 'error'
+        result_payload = {
+            'request_id': args.launch_request_id,
+            'status': result_status,
+            'project': str(args.project.resolve()),
+            'fqbn': str(studio.config_data.get('fqbn', '') or '') if result_status == 'opened' else '',
+        }
+        if result_status == 'error':
+            result_payload['error'] = 'Редактор не смог открыть выбранный проект или применить профиль.'
+        try:
+            with LaunchRequestLock(args.launch_result):
+                if not args.launch_result.exists():
+                    if result_status == 'opened' and args.flprog_menu and transfer is not None:
+                        try:
+                            # Record acceptance without deleting the source until
+                            # the bridge has an exclusive opened acknowledgement.
+                            transfer = acknowledge_transfer(studio.work_root, studio.project,
+                                                            remove_source=False)
+                            atomic_json_write(args.launch_result, result_payload, exclusive=True)
+                            try:
+                                transfer['source_removed'] = remove_received_source(transfer)
+                                atomic_json_write(Path(studio.project).parent / 'handoff.json', transfer)
+                                studio.transfer_keep = transfer.get('keep_generated_projects', 10)
+                                cleanup_transfers(studio.work_root, keep=studio.transfer_keep,
+                                                  current=studio.project)
+                            except (OSError, ValueError, KeyError) as exc:
+                                studio.append_output('Не удалось обновить запись передачи: %s\n' % exc, 'error')
+                        except (OSError, ValueError, KeyError) as exc:
+                            result_payload['status'] = 'error'
+                            result_payload['error'] = ('Передача из FLProg не подтверждена: ' + str(exc))[:1000]
+                            try:
+                                atomic_json_write(args.launch_result, result_payload, exclusive=True)
+                            except OSError:
+                                pass
+                            opened = False
+                    else:
+                        atomic_json_write(args.launch_result, result_payload, exclusive=True)
+                else:
+                    opened = False
+                    studio.set_status('Запрос запуска уже завершён; источник передачи не изменён.')
+        except (OSError, TimeoutError, ValueError) as exc:
+            opened = False
+            studio.set_status('Не удалось подтвердить открытие проекта: ' + str(exc))
     if opened and args.compile:
         studio.after(350, studio.start_build)
     studio.mainloop()

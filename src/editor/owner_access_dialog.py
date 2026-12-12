@@ -25,12 +25,30 @@ def persist_owner_access_enabled(app, enabled):
     sanitized = set_enabled(bool(enabled))
     app.config_data.update(sanitized)
     try:
-        app.persist()
+        persisted = app.persist()
+        if persisted is False:
+            raise OSError('Настройка защиты не была сохранена на диск.')
     except Exception:
         if previous_present:
             app.config_data['owner_access_enabled'] = previous
         else:
             app.config_data.pop('owner_access_enabled', None)
+        raise
+
+
+def _persist_owner_recovery_connection(app, settings):
+    """Save recovery connection settings and restore them if persistence fails."""
+    previous_present = 'owner_recovery_connection' in app.config_data
+    previous = app.config_data.get('owner_recovery_connection')
+    app.config_data['owner_recovery_connection'] = settings
+    try:
+        if app.persist() is False:
+            raise OSError('Настройки owner recovery не были сохранены.')
+    except Exception:
+        if previous_present:
+            app.config_data['owner_recovery_connection'] = previous
+        else:
+            app.config_data.pop('owner_recovery_connection', None)
         raise
     return get_settings(app.config_data)
 
@@ -495,16 +513,9 @@ class OwnerAccessPanel(tk.Frame):
         values = RecoverySettingsPrompt(self.app, self, self.recovery_settings).result
         if values is None:
             return
-        previous_present = 'owner_recovery_connection' in self.app.config_data
-        previous = self.app.config_data.get('owner_recovery_connection')
-        self.app.config_data['owner_recovery_connection'] = values
         try:
-            self.app.persist()
+            _persist_owner_recovery_connection(self.app, values)
         except Exception as exc:
-            if previous_present:
-                self.app.config_data['owner_recovery_connection'] = previous
-            else:
-                self.app.config_data.pop('owner_recovery_connection', None)
             self._set_error_status('Не удалось сохранить настройки: ', self._safe_error(exc))
             return
         self.recovery_settings = values
@@ -730,20 +741,14 @@ class OwnerAccessPanel(tk.Frame):
         except Exception as exc:
             self._set_status('Параметры комплекта не переданы в панель: %s', translate_ui_text(self._safe_error(exc)))
             return
-        previous = self.app.config_data.get('owner_recovery_connection')
         settings = {'transport': 'uart' if profile.get('mcu', '').casefold().startswith('stm32') else 'tcp',
                     'host': '', 'port': 4433, 'serial_port': '', 'serial_baud': 115200,
                     'device_ca_path': '', 'server_cert_sha256': ''}
         settings['device_ca_path'] = str(ca_path)
         settings['server_cert_sha256'] = service_pin.lower()
-        self.app.config_data['owner_recovery_connection'] = settings
         try:
-            self.app.persist()
+            _persist_owner_recovery_connection(self.app, settings)
         except Exception:
-            if previous is None:
-                self.app.config_data.pop('owner_recovery_connection', None)
-            else:
-                self.app.config_data['owner_recovery_connection'] = previous
             self._set_status('Параметры CA/pin не сохранены; прежние настройки восстановлены.')
             return
         self.recovery_settings = settings

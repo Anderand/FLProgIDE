@@ -1,11 +1,13 @@
 """Discoverable editor actions, keyboard routing, find and replace."""
 import os
+import bisect
 import re
 import tkinter as tk
 from tkinter import ttk
 from editor_keys import key_name, modifiers
 from editor_widgets import BG, PANEL, FG, MUTED, ACCENT
 from code_structure import function_symbols
+from editor_search import MatchIndex, SearchWorker, next_match, replace_matches
 from editor_theme import (SURFACE, SELECT, BORDER, NAVY, NAV_TEXT, NAV_MUTED, CYAN, HOVER,
                           FONT_UI, FONT_SMALL, FONT_HEADING, FONT_TITLE,
                           DIALOG_PAD, SECTION_PAD, CONTROL_GAP, center_dialog,
@@ -26,6 +28,7 @@ class EditorFeatures:
         return {
             'Файл': [('Открыть проект…', 'Ctrl+O', self.open_project), ('Открыть папку проекта', '', self.open_project_folder),
                      ('Новый проект…', 'Ctrl+N', self.new_project),
+                     ('Проекты из FLProg…', '', self.show_transfer_history),
                      ('Быстро открыть файл…', 'Ctrl+P', self.quick_open), ('Сохранить', 'Ctrl+S', self.save_current),
                      ('Сохранить всё', 'Ctrl+Shift+S', self.save_all_action), ('Закрыть вкладку', 'Ctrl+W', self.close_tab),
                      ('Вернуть закрытую вкладку', 'Ctrl+Shift+T', self.reopen_tab),
@@ -110,7 +113,7 @@ class EditorFeatures:
         name = getattr(method, '__name__', '')
         if name == 'cancel_build':
             return bool(self.busy and getattr(self.service, 'can_cancel', False))
-        tools = {'show_board_info', 'archive_project', 'show_main_ino',
+        tools = {'show_board_info', 'show_transfer_history', 'archive_project', 'show_main_ino',
                  'save_as_project', 'format_rt_hw_header'}
         if name in tools:
             return not (self.busy or self.hardware_busy or self.service.running or
@@ -118,6 +121,17 @@ class EditorFeatures:
         blocked = {'open_project', 'new_project', 'settings_dialog', 'start_build',
                    'start_export', 'start_upload', 'open_firmware_manager', 'start_warmup'}
         return not (self.busy and name in blocked)
+
+    def show_transfer_history(self):
+        if not self.ensure_idle():
+            return
+        from transfer_history import TransferHistoryDialog
+        dialog = getattr(self, 'transfer_history_dialog', None)
+        if dialog and dialog.winfo_exists():
+            dialog.lift()
+            return dialog
+        self.transfer_history_dialog = TransferHistoryDialog(self)
+        return self.transfer_history_dialog
 
     def bind_shortcuts(self):
         self.chord_pending = False
@@ -276,6 +290,12 @@ class EditorFeatures:
         body.columnconfigure(1, weight=1)
         self.find_var, self.replace_var = tk.StringVar(), tk.StringVar()
         self.find_case, self.find_word = tk.BooleanVar(), tk.BooleanVar()
+        self.find_job = None
+        self._find_worker = None
+        self._find_poll_job = None
+        self._find_token = None
+        self._find_requested = None
+        self._find_pending_action = None
         tk.Label(body, text='Найти', width=9, anchor='w', bg=PANEL, fg=MUTED, font=FONT_SMALL).grid(row=0, column=0, sticky='w', padx=(0, CONTROL_GAP))
         self.find_entry = ttk.Entry(body, textvariable=self.find_var, width=29)
         self.find_entry.grid(row=0, column=1, sticky='ew')
@@ -288,7 +308,7 @@ class EditorFeatures:
         options = tk.Frame(body, bg=PANEL)
         options.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(CONTROL_GAP, 0))
         for title, var in (('Аа', self.find_case), ('Слово целиком', self.find_word)):
-            ttk.Checkbutton(options, text=title, variable=var, command=self.highlight_matches).pack(side='left', padx=(0, SECTION_PAD))
+            ttk.Checkbutton(options, text=title, variable=var, command=self.schedule_highlight_matches).pack(side='left', padx=(0, SECTION_PAD))
         self.find_count = tk.Label(options, text='', bg=PANEL, fg=MUTED, font=FONT_SMALL)
         self.find_count.pack(side='right')
         self.replace_row = tk.Frame(body, bg=PANEL)
@@ -301,7 +321,116 @@ class EditorFeatures:
         actions.grid(row=0, column=2, padx=(CONTROL_GAP, 0))
         ttk.Button(actions, text='Заменить', style='Accent.TButton', command=self.replace_one).pack(side='left', padx=(0, CONTROL_GAP))
         ttk.Button(actions, text='Заменить всё', command=self.replace_all).pack(side='left')
-        self.find_var.trace_add('write', lambda *a: self.highlight_matches())
+        self.find_var.trace_add('write', lambda *a: self.schedule_highlight_matches())
+
+    def schedule_highlight_matches(self):
+        if not self.find_bar.winfo_manager():
+            return
+        doc = self.active_doc()
+        if not doc:
+            return
+        key = self._search_key(doc)
+        if key == getattr(doc, '_search_cache_key', None):
+            if self.find_job:
+                try:
+                    self.after_cancel(self.find_job)
+                except tk.TclError:
+                    pass
+            self.find_job = self.after_idle(self._run_scheduled_highlight)
+            return
+        pending = self._find_pending_action
+        self.cancel_find_job()
+        if pending and pending[0] is doc and pending[1] in (None, key):
+            self._find_pending_action = pending
+        self.find_job = self.after(100, self._start_find_search)
+
+    def _run_scheduled_highlight(self):
+        self.find_job = None
+        self.highlight_matches()
+
+    def _search_key(self, doc):
+        return (doc.revision, bool(doc.text.edit_modified()), self.find_var.get(),
+                bool(self.find_case.get()), bool(self.find_word.get()))
+
+    def _start_find_search(self):
+        self.find_job = None
+        doc = self.active_doc()
+        if not doc or not self.find_bar.winfo_manager():
+            return
+        needle = self.find_var.get()
+        key = self._search_key(doc)
+        if not needle:
+            doc._search_cache_matches = MatchIndex()
+            doc._search_cache_key = key
+            self.highlight_matches(force=True)
+            return
+        # Tk is read only here, on its owning thread. Regex scanning happens in
+        # the one persistent worker and never calls Tk.
+        source = doc.content()
+        key = self._search_key(doc)
+        if self._find_worker is None:
+            self._find_worker = SearchWorker()
+        token = self._find_worker.submit(key, source, needle,
+            bool(self.find_case.get()), bool(self.find_word.get()))
+        self._find_token = token
+        self._find_requested = (doc, key)
+        self.find_count.configure(text='Поиск…')
+        self._schedule_find_poll()
+
+    def _schedule_find_poll(self):
+        if self._find_poll_job is None:
+            self._find_poll_job = self.after(30, self._poll_find_result)
+
+    def _poll_find_result(self):
+        self._find_poll_job = None
+        if not self._find_worker:
+            return
+        result = self._find_worker.take_result()
+        if result is None:
+            if self._find_requested:
+                self._schedule_find_poll()
+            return
+        token, key, matches = result
+        request = self._find_requested
+        if (request and token == self._find_token and key == request[1] and
+                self.active_doc() is request[0] and self.find_bar.winfo_manager() and
+                self._search_key(request[0]) == key):
+            doc = request[0]
+            doc._search_cache_matches = matches
+            doc._search_cache_key = key
+            self._find_requested = None
+            self.highlight_matches(force=True)
+            pending, self._find_pending_action = self._find_pending_action, None
+            if pending and pending[0] is doc and pending[1] in (None, key):
+                action, backward = pending[2], pending[3]
+                if action == 'find':
+                    self.find_next(backward)
+                elif action == 'replace_one':
+                    self.replace_one()
+                elif action == 'replace_all':
+                    self.replace_all()
+        elif request:
+            self._find_requested = None
+            if self.find_bar.winfo_manager() and self.active_doc():
+                self.schedule_highlight_matches()
+
+    def cancel_find_job(self):
+        if self.find_job:
+            try:
+                self.after_cancel(self.find_job)
+            except tk.TclError:
+                pass
+            self.find_job = None
+        if self._find_worker:
+            self._find_worker.cancel()
+        self._find_requested = None
+        self._find_pending_action = None
+        if self._find_poll_job:
+            try:
+                self.after_cancel(self._find_poll_job)
+            except tk.TclError:
+                pass
+            self._find_poll_job = None
 
     def show_find(self, replace=False):
         doc = self.active_doc()
@@ -313,39 +442,94 @@ class EditorFeatures:
             if '\n' not in value:
                 self.find_var.set(value)
         self.find_bar.pack(fill='x', before=self.tabs, padx=12, pady=(0, 12))
+        doc.search_refresh_callback = self.schedule_highlight_matches
         if replace:
             self.replace_row.grid(row=2, column=0, columnspan=3, sticky='ew', pady=(12, 0))
         self.find_entry.focus_set()
         self.find_entry.selection_range(0, 'end')
-        self.highlight_matches()
+        self.schedule_highlight_matches()
+        if not getattr(doc, '_search_configure_bound', False):
+            doc.text.bind('<Configure>', lambda _event: self.schedule_highlight_matches(), add='+')
+            doc._search_configure_bound = True
 
     def show_replace(self):
         self.show_find(replace=True)
 
     def hide_find(self):
+        self.cancel_find_job()
         self.find_bar.pack_forget()
         self.replace_row.grid_remove()
+        doc = self.active_doc()
+        if doc:
+            doc.text.tag_remove('search', '1.0', 'end')
+            doc._search_highlight_range = None
         if self.active_doc():
             self.active_doc().text.focus_set()
 
     def matches(self):
         doc, needle = self.active_doc(), self.find_var.get()
-        if not doc or not needle:
-            return []
-        pattern = re.escape(needle)
-        if self.find_word.get():
-            pattern = r'(?<!\w)'+pattern+r'(?!\w)'
-        flags = 0 if self.find_case.get() else re.IGNORECASE
-        return [(m.start(), m.end()) for m in re.finditer(pattern, doc.content(), flags)]
+        if not doc:
+            return MatchIndex()
+        key = self._search_key(doc)
+        if getattr(doc, '_search_cache_key', None) != key:
+            self.schedule_highlight_matches()
+            return MatchIndex()
+        return getattr(doc, '_search_cache_matches', MatchIndex())
 
-    def highlight_matches(self):
+    def highlight_matches(self, force=False):
         doc = self.active_doc()
         if not doc:
             return
-        doc.text.tag_remove('search', '1.0', 'end')
+        if not self.find_bar.winfo_manager():
+            return
+        if getattr(self, '_find_doc', None) is not doc:
+            old_doc = getattr(self, '_find_doc', None)
+            if old_doc:
+                try:
+                    if old_doc.winfo_exists():
+                        old_doc.text.tag_remove('search', '1.0', 'end')
+                        old_doc._search_highlight_range = None
+                        old_doc._search_cache_matches = None
+                        old_doc._search_cache_key = None
+                except tk.TclError:
+                    pass
+            self._find_doc = doc
+            doc.search_refresh_callback = self.schedule_highlight_matches
+        key = self._search_key(doc)
+        if not force and key != getattr(doc, '_search_cache_key', None):
+            self.schedule_highlight_matches()
+            return
+        if key != getattr(doc, '_search_cache_key', None):
+            self.schedule_highlight_matches()
+            return
         matches = self.matches()
-        for start, end in matches[:5000]:
-            doc.text.tag_add('search', doc.index_at(start), doc.index_at(end))
+        try:
+            top = doc.offset('@0,0')
+            bottom = doc.offset('@%d,%d' % (max(1, doc.text.winfo_width()-1),
+                                             max(1, doc.text.winfo_height()-1)))
+        except tk.TclError:
+            top, bottom = 0, 0
+        previous = getattr(doc, '_search_highlight_range', None)
+        if previous:
+            doc.text.tag_remove('search', doc.index_at(previous[0]), doc.index_at(previous[1]))
+        if not self.find_var.get():
+            doc.text.tag_remove('search', '1.0', 'end')
+            doc._search_highlight_range = None
+            self.find_count.configure(text='')
+            return
+        begin = max(0, top-len(self.find_var.get()))
+        index = bisect.bisect_left(matches, (begin,))
+        indices = []
+        painted = 0
+        while index < len(matches) and matches[index][0] <= bottom and painted < 500:
+            start, end = matches[index]
+            if end >= top:
+                indices.extend((doc.index_at(start), doc.index_at(end)))
+                painted += 1
+            index += 1
+        for begin in range(0, len(indices), 400):
+            doc.text.tag_add('search', *indices[begin:begin+400])
+        doc._search_highlight_range = (top, bottom) if indices else None
         self.find_count.configure(text=('%d совпадений' % len(matches)) if self.find_var.get() else '')
 
     def show_match(self, match):
@@ -358,6 +542,7 @@ class EditorFeatures:
         doc.text.tag_remove('sel', '1.0', 'end')
         doc.text.tag_add('sel', start, end)
         doc.cursor_changed()
+        self.schedule_highlight_matches()
 
     def find_next(self, backward=False):
         doc, matches = self.active_doc(), self.matches()
@@ -365,16 +550,14 @@ class EditorFeatures:
             self.show_find()
             return
         if not matches:
+            key = self._search_key(doc)
+            if getattr(doc, '_search_cache_key', None) != key:
+                self._find_pending_action = (doc, key, 'find', bool(backward))
             return
         pos = doc.offset('insert')
         selection = doc.selection()
         selected = tuple(doc.offset(index) for index in selection) if selection else None
-        if backward:
-            choices = [match for match in matches if match[0] < pos]
-            match = choices[-1] if choices else matches[-1]
-        else:
-            choices = [match for match in matches if match[0] >= pos and match != selected]
-            match = choices[0] if choices else matches[0]
+        match = next_match(matches, pos, backward, selected)
         self.show_match(match)
 
     def replace_one(self):
@@ -382,30 +565,45 @@ class EditorFeatures:
         if not doc or doc.readonly:
             self.set_status('Замена доступна только в редактируемом файле проекта')
             return
+        if getattr(doc, '_search_cache_key', None) != self._search_key(doc):
+            self._find_pending_action = (doc, self._search_key(doc), 'replace_one', False)
+            self.schedule_highlight_matches()
+            return
         selection = doc.selection()
         selected = tuple(doc.offset(index) for index in selection) if selection else None
         if selected not in self.matches():
+            if getattr(doc, '_search_cache_key', None) != self._search_key(doc):
+                self._find_pending_action = (doc, self._search_key(doc), 'replace_one', False)
             self.find_next()
             return
         with doc.transaction():
             doc.replace_selection(self.replace_var.get())
-        self.highlight_matches()
-        self.find_next()
+        self._find_pending_action = (doc, None, 'find', False)
+        self.schedule_highlight_matches()
 
     def replace_all(self):
         doc = self.active_doc()
         if not doc or doc.readonly:
             self.set_status('Замена доступна только в редактируемом файле проекта')
             return
+        if getattr(doc, '_search_cache_key', None) != self._search_key(doc):
+            self._find_pending_action = (doc, self._search_key(doc), 'replace_all', False)
+            self.schedule_highlight_matches()
+            return
         matches = self.matches()
         if not matches:
+            if getattr(doc, '_search_cache_key', None) != self._search_key(doc):
+                self._find_pending_action = (doc, self._search_key(doc), 'replace_all', False)
             return
         doc.unfold_all()
+        source = doc.content()
+        replaced = replace_matches(source, matches, self.replace_var.get())
         with doc.transaction():
-            for start, end in reversed(matches):
-                doc.text.replace(doc.index_at(start), doc.index_at(end), self.replace_var.get())
+            # One Tk command keeps large replace-all operations in a single
+            # undo step and avoids millions of Tcl crossings for dense hits.
+            doc.text.replace('1.0', 'end-1c', replaced)
             doc.text.tag_remove('sel', '1.0', 'end')
-        self.highlight_matches()
+        self.schedule_highlight_matches()
         self.set_status('Заменено совпадений: %d · Ctrl+Z отменяет всю замену' % len(matches))
 
     def choices_dialog(self, title, commands):

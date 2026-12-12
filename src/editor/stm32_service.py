@@ -182,7 +182,7 @@ def board_profile(cli, config, fqbn):
     vendor, arch, board = base.split(':')
     if arch != 'stm32':
         raise ValueError('Для этих способов прошивки выберите плату STM32.')
-    platform = BoardService(cli, config, Path(config).parent).installed_platforms().get(vendor + ':' + arch)
+    platform = BoardService(cli, config, Path(config).parent)._installed_platform(vendor, arch)
     if not platform:
         raise ValueError('Не установлен пакет STM32.')
     raw = {}

@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 
 from deployment import app_data_root
+from shared_build_cache import cache_maintenance_lock
 
 PROFILE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 TEMP_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 PROFILE_CACHE_LIMIT_BYTES = 1024 * 1024 * 1024
 KEEP_NEWEST_PROFILES = 3
+KEEP_NEWEST_COMPILER_OBJECTS = 3
 _REPARSE_POINT = 0x400
 _LOCK_ERRORS = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
 
@@ -64,7 +67,7 @@ def _measure(path: Path) -> tuple[int, int]:
             item = Path(parent) / name
             if _is_reparse(item):
                 raise ValueError(f'Ссылка или точка повторной обработки запрещена: {item}')
-            info = item.stat(follow_symlinks=False)
+            info = item.lstat()
             size += info.st_size
             count += 1
     return size, count
@@ -90,8 +93,7 @@ def _remove_tree(path: Path) -> tuple[int, int]:
     return size, count
 
 
-def _profile_locked(profile: Path) -> bool:
-    lock_path = profile / '.build.lock'
+def _lock_file_busy(lock_path: Path) -> bool:
     if not lock_path.exists():
         return False
     if _is_reparse(lock_path):
@@ -121,6 +123,21 @@ def _profile_locked(profile: Path) -> bool:
         stream.close()
 
 
+def _profile_locked(profile: Path) -> bool:
+    return _lock_file_busy(profile / '.build.lock')
+
+
+def _active_builds(storage: Path):
+    root = storage / 'build' / 'active-builds'
+    if not root.exists():
+        return []
+    active = []
+    for path in root.glob('*.lock'):
+        if _lock_file_busy(path):
+            active.append(str(path))
+    return active
+
+
 def _cache_paths(root=None):
     storage = Path(root).resolve() if root is not None else Path(app_data_root()).resolve()
     return storage, storage / 'build' / 'shared-inputs', storage / 'cache' / 'compiler'
@@ -141,12 +158,18 @@ def inspect_cache(root=None) -> dict:
     return result
 
 
-def clear_caches(root=None) -> dict:
+def _clear_caches_locked(root=None) -> dict:
     """Manually clear only shared-input profiles and compiler object cache."""
     storage, profiles, compiler = _cache_paths(root)
     result = {'ok': True, 'bytes_removed': 0, 'files_removed': 0,
               'removed': [], 'skipped': [], 'errors': []}
     try:
+        active_builds = _active_builds(storage)
+        if active_builds:
+            result['ok'] = False
+            result['errors'].append({'path': str(storage / 'build'),
+                'error': 'Очистка отклонена: выполняется сборка.', 'active_builds': active_builds})
+            return result
         if _arduino_cli_running():
             result['ok'] = False
             result['errors'].append({'error': 'Arduino CLI is running; cache cleanup was refused.'})
@@ -188,6 +211,12 @@ def clear_caches(root=None) -> dict:
     return result
 
 
+def clear_caches(root=None) -> dict:
+    storage, _profiles, _compiler = _cache_paths(root)
+    with cache_maintenance_lock(storage / 'build'):
+        return _clear_caches_locked(root)
+
+
 def _arduino_cli_running() -> bool:
     """Best-effort Windows process check; fail closed if inspection fails."""
     completed = subprocess.run(
@@ -211,7 +240,7 @@ def _profile_slots(profile_root: Path):
     return sorted(slots, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
 
 
-def _prune_profiles(storage: Path, path: Path, now: float):
+def _prune_profiles(storage: Path, path: Path, now: float, limit_bytes=PROFILE_CACHE_LIMIT_BYTES):
     summary = {'bytes_removed': 0, 'files_removed': 0, 'removed': [],
                'skipped': [], 'errors': []}
     try:
@@ -228,7 +257,7 @@ def _prune_profiles(storage: Path, path: Path, now: float):
                     summary['skipped'].append({'path': str(slot), 'reason': 'locked'})
                     continue
                 stale = now - slot.stat().st_mtime > PROFILE_MAX_AGE_SECONDS
-                over_limit = total > PROFILE_CACHE_LIMIT_BYTES
+                over_limit = total > limit_bytes
                 if not stale and not over_limit:
                     continue
                 _safe_tree(slot, storage)
@@ -280,19 +309,109 @@ def _prune_temp_root(storage: Path, path: Path, now: float):
     return summary
 
 
-def prune_stale(root=None, *, now=None) -> dict:
+def _compiler_objects(storage: Path, compiler: Path, category: str):
+    root = compiler / category
+    _safe_tree(root, storage)
+    if not root.exists():
+        return []
+    objects = []
+    for item in root.iterdir():
+        if _is_reparse(item):
+            raise ValueError(f'Ссылка в кэше компилятора запрещена: {item}')
+        if not item.is_dir() or not re.fullmatch(r'[0-9a-fA-F]{32}', item.name):
+            continue
+        _safe_tree(item, storage)
+        latest_mtime = item.stat().st_mtime
+        for parent, dirs, files in os.walk(item, followlinks=False):
+            for child in dirs + files:
+                latest_mtime = max(latest_mtime, (Path(parent) / child).stat().st_mtime)
+        objects.append((latest_mtime, item))
+    return sorted(objects, key=lambda value: (value[0], value[1].name.casefold()))
+
+
+def _prune_total_cache(storage: Path, profiles: Path, compiler: Path,
+                       total_cache_limit_mib: int) -> dict:
+    """Soft quota: prune only recognized compiler objects, after preserving profile policy."""
+    summary = {'bytes_removed': 0, 'files_removed': 0, 'removed': [],
+               'skipped': [], 'errors': [], 'bytes_before': 0, 'bytes_after': 0}
+    limit_bytes = total_cache_limit_mib * 1024 * 1024
+    try:
+        active = _active_builds(storage)
+        if active:
+            summary['skipped'].append({'reason': 'active_build', 'active_builds': active})
+            return summary
+        if _arduino_cli_running():
+            summary['skipped'].append({'reason': 'arduino_cli_running'})
+            return summary
+        _safe_tree(profiles, storage)
+        locked_profiles = [str(profile) for profile in _profile_slots(profiles)
+                           if _profile_locked(profile)]
+        if locked_profiles:
+            summary['skipped'].append({'reason': 'profile_locked', 'profiles': locked_profiles})
+            return summary
+        _safe_tree(compiler, storage)
+        profile_bytes = _measure(profiles)[0]
+        compiler_bytes = _measure(compiler)[0]
+        total_bytes = profile_bytes + compiler_bytes
+        summary['bytes_before'] = total_bytes
+        for category in ('sketches', 'cores'):
+            if total_bytes <= limit_bytes:
+                break
+            objects = _compiler_objects(storage, compiler, category)
+            # Preserve the three most recently used objects in every category.
+            candidates = objects[:-KEEP_NEWEST_COMPILER_OBJECTS]
+            for _last_used, item in candidates:
+                if total_bytes <= limit_bytes:
+                    break
+                if _profile_locked(item):
+                    summary['skipped'].append({'path': str(item), 'reason': 'locked'})
+                    continue
+                _safe_tree(item, storage)
+                byte_count, file_count = _remove_tree(item)
+                total_bytes -= byte_count
+                summary['bytes_removed'] += byte_count
+                summary['files_removed'] += file_count
+                summary['removed'].append({'path': str(item), 'name': item.name,
+                    'category': category, 'bytes': byte_count, 'files': file_count,
+                    'reason': 'total_cache_limit'})
+        summary['bytes_after'] = total_bytes
+        if total_bytes > limit_bytes:
+            summary['skipped'].append({'reason': 'soft_limit_unmet',
+                'limit_bytes': limit_bytes, 'remaining_bytes': total_bytes})
+    except Exception as exc:
+        summary['errors'].append({'path': str(compiler), 'error': str(exc)})
+    return summary
+
+
+def _prune_stale_locked(root=None, *, now=None, profile_limit_mib=1024,
+                        total_cache_limit_mib=0) -> dict:
     """Prune old/over-quota profiles and old upload/export temp directories.
 
-    Compiler object cache is intentionally excluded from automatic pruning.
+    Compiler objects are excluded unless a nonzero total soft limit is explicitly configured.
     """
     storage, profiles, _compiler = _cache_paths(root)
     now = time.time() if now is None else float(now)
+    if (not isinstance(profile_limit_mib, int) or isinstance(profile_limit_mib, bool) or
+            not 64 <= profile_limit_mib <= 65536):
+        profile_limit_mib = 1024
+    if (not isinstance(total_cache_limit_mib, int) or isinstance(total_cache_limit_mib, bool) or
+            (total_cache_limit_mib != 0 and not 64 <= total_cache_limit_mib <= 65536)):
+        total_cache_limit_mib = 0
+    limit_bytes = profile_limit_mib * 1024 * 1024
+    active_builds = _active_builds(storage)
+    if active_builds:
+        skipped = [{'path': path, 'reason': 'active_build'} for path in active_builds]
+        return {'ok': True, 'bytes_removed': 0, 'files_removed': 0, 'removed': [],
+                'skipped': skipped, 'errors': [], 'details': {}}
     details = {
-        'shared_inputs': _prune_profiles(storage, profiles, now),
+        'shared_inputs': _prune_profiles(storage, profiles, now, limit_bytes),
         'upload_artifacts': _prune_temp_root(storage, storage / 'build' / 'upload-artifacts', now),
         'ready_upload_artifacts': _prune_temp_root(storage, storage / 'build' / 'ready-upload-artifacts', now),
         'export_staging': _prune_temp_root(storage, storage / 'build' / 'export-staging', now),
     }
+    if total_cache_limit_mib:
+        details['total_cache'] = _prune_total_cache(storage, profiles, _compiler,
+                                                    total_cache_limit_mib)
     removed = [entry for value in details.values() for entry in value['removed']]
     skipped = [entry for value in details.values() for entry in value['skipped']]
     errors = [entry for value in details.values() for entry in value['errors']]
@@ -300,10 +419,20 @@ def prune_stale(root=None, *, now=None) -> dict:
             'files_removed': sum(x['files'] for x in removed), 'removed': removed,
             'skipped': skipped, 'errors': errors, 'details': details}
 
+
+def prune_stale(root=None, *, now=None, profile_limit_mib=1024,
+                total_cache_limit_mib=0) -> dict:
+    storage, _profiles, _compiler = _cache_paths(root)
+    with cache_maintenance_lock(storage / 'build'):
+        return _prune_stale_locked(root, now=now, profile_limit_mib=profile_limit_mib,
+                                   total_cache_limit_mib=total_cache_limit_mib)
+
 # Singular aliases used by the editor service boundary.
 def clear_cache(root=None) -> dict:
     return clear_caches(root)
 
 
-def prune_cache(root=None, *, now=None) -> dict:
-    return prune_stale(root, now=now)
+def prune_cache(root=None, *, now=None, profile_limit_mib=1024,
+                total_cache_limit_mib=0) -> dict:
+    return prune_stale(root, now=now, profile_limit_mib=profile_limit_mib,
+                       total_cache_limit_mib=total_cache_limit_mib)

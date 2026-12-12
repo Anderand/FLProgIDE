@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 from builtin_tools import prepare_builtin_tools
 from settings_store import load_settings
@@ -69,6 +70,24 @@ def configure_temporary_directory(root=None):
         os.environ[name] = str(temporary)
     tempfile.tempdir = str(temporary)
     return temporary
+
+
+def _atomic_write_text(path, text, encoding='utf-8'):
+    """Replace one owned configuration file atomically in its destination folder."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with temporary.open('w', encoding=encoding, newline='') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(str(temporary), str(path))
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def read_cli_configuration(path, cli):
@@ -209,7 +228,7 @@ def portable_defaults(root, settings=None):
     serialized = json.dumps(config, ensure_ascii=False, indent=2)
     if not config_path.exists() or config_path.read_text(encoding='utf-8') != serialized:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(serialized, encoding='utf-8')
+        _atomic_write_text(config_path, serialized, encoding='utf-8')
     libraries = list(dict.fromkeys(str(paths[key]) for key in ('flprog_libraries', 'ide_libraries')))
     return dict({key: str(path) for key, path in dict(paths, **workspace).items()}, library_roots=libraries,
                 extra_libraries=libraries, flprog_root=str(flprog) if embedded else '')

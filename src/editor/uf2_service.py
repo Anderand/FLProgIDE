@@ -184,8 +184,15 @@ def copy_uf2_to_drive(image, drive, expected_family, allow_absolute_block=False)
                            if item['root'] == str(root)), None)
     if matching_drive is None:
         raise ValueError('Выбранный диск больше не распознаётся как BOOTSEL. Нажмите «Повторить поиск».')
+    if not matching_drive.get('volume_serial') or not drive.get('volume_serial'):
+        raise ValueError('Загрузочный том не сообщает устойчивый серийный номер. Передача заблокирована; выберите устройство с доступной идентификацией.')
     if matching_drive.get('volume_serial') != drive.get('volume_serial'):
         raise ValueError('Загрузочный том сменился после поиска. Повторите поиск и выберите устройство заново.')
+    if (not drive.get('board_id') or
+            str(matching_drive.get('board_id', '')).casefold() != str(drive.get('board_id', '')).casefold()):
+        raise ValueError('Идентификатор платы BOOTSEL изменился после выбора. Повторите поиск и выберите плату заново.')
+    if os.path.normcase(str(matching_drive['root'])) != os.path.normcase(str(root)):
+        raise ValueError('Адрес BOOTSEL-тома изменился после выбора. Повторите поиск.')
     if family not in matching_drive['family_ids']:
         raise ValueError('UF2 не подходит семейству выбранного BOOTSEL-диска.')
     if (root / source.name).resolve() == source:

@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+*.bak
+/dist/
+/tests/0200_AppData/

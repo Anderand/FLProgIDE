@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "messages": {
+    "Выберите папку FLProg — четыре пути ниже заполнятся автоматически.": "Choose the FLProg folder; the four paths below will be filled automatically.",
+    "Можно указать каталоги вручную. Изменения применятся после сохранения.": "You can enter the folders manually. Changes take effect after you save.",
+    "Пути заполнены из FLProg. При необходимости измените их и сохраните настройки.": "Paths were filled from FLProg. Edit them if needed, then save settings.",
+    "Выберите папку FLProg, рядом с flp.exe и ideV8.": "Select the FLProg folder containing flp.exe and ideV8.",
+    "В выбранной папке не найдена ideV8. Укажите папку FLProg или папку, содержащую FLProg.": "ideV8 was not found in the selected folder. Choose the FLProg folder or a folder containing FLProg.",
+    "В установке FLProg не найдена папка: %s": "Folder not found in the FLProg installation: %s"
+  }
+}

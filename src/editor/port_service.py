@@ -84,6 +84,8 @@ def upload_target(value):
         password = str(value.get('password') or '')
         if any(char in password for char in ('\0', '\r', '\n')):
             raise ValueError('Пароль OTA не должен содержать переносы строк или нулевой символ.')
+        if len(password.encode('utf-8')) > 4096:
+            raise ValueError('Пароль OTA превышает допустимый размер (4096 байт UTF-8).')
         target['password'] = password
     else:
         raise ValueError('Выберите режим USB/COM или OTA.')
@@ -120,7 +122,23 @@ def upload_command(cli, config, fqbn, sketch, artifacts, target, verbose=False):
             raise ValueError('Сборка не создала файл программы для OTA: ' + binary.name)
         executable = platform['folder'] / 'tools/espota.exe'
         script = platform['folder'] / 'tools/espota.py'
-        if executable.is_file():
+        if target['password']:
+            if not script.is_file():
+                raise ValueError('Для ESP OTA с паролем требуется espota.py; пароль не передан в espota.exe.')
+            runtime = Path(sys.executable)
+            if runtime.name.casefold() == 'pythonw.exe':
+                runtime = runtime.with_name('python.exe')
+            elif runtime.name.casefold() != 'python.exe':
+                candidate = runtime.with_name('python.exe')
+                if candidate.is_file():
+                    runtime = candidate
+            if runtime.name.casefold() != 'python.exe' or not runtime.is_file():
+                raise ValueError('Для безопасной ESP OTA с паролем требуется штатный python.exe.')
+            helper = Path(__file__).resolve().with_name('esp_ota_runner.py')
+            if not helper.is_file():
+                raise ValueError('В комплекте отсутствует безопасный помощник ESP OTA.')
+            command = [str(runtime), '-I', '-B', str(helper), str(script)]
+        elif executable.is_file():
             command = [str(executable)]
         elif script.is_file():
             runtime = Path(sys.executable)
@@ -130,8 +148,11 @@ def upload_command(cli, config, fqbn, sketch, artifacts, target, verbose=False):
         else:
             raise ValueError('В выбранном ядре отсутствует espota.exe или espota.py.')
         # The vendor uploader accepts explicit IP/hostname without requiring mDNS.
-        return command + ['-i', target['address'], '-p', str(target['ota_port']),
-                          '--auth=' + target['password'], '-f', str(binary)]
+        command.extend(['-i', target['address'], '-p', str(target['ota_port'])])
+        if not target['password']:
+            command.append('--auth=')
+        command.extend(['-f', str(binary)])
+        return command
     command = [str(cli), 'upload', '--config-file', str(config), '--fqbn', fqbn,
                '--input-dir', str(artifacts), '--port', target['address'], str(sketch)]
     if target['verify']:
@@ -304,12 +325,22 @@ class UploadPortLock:
         target = upload_target(target)
         self.address = target['address']
         identity = '%s|%s|%s' % (target['protocol'], self.address, target.get('ota_port', ''))
-        self.filename = self.address + '.lock' if target['protocol'] in ('serial', 'stm32_uart') else hashlib.sha256(identity.encode('utf-8')).hexdigest() + '.lock'
+        if target['protocol'] in ('serial', 'stm32_uart'):
+            normalized_address = str(self.address).strip().upper()
+            if not re.fullmatch(r'COM[1-9][0-9]*', normalized_address):
+                raise ValueError('Некорректный адрес COM-порта для блокировки.')
+            self.filename = 'port-' + normalized_address + '.lock'
+        else:
+            self.filename = hashlib.sha256(identity.encode('utf-8')).hexdigest() + '.lock'
         self.stream = None
 
     def __enter__(self):
-        self.folder.mkdir(parents=True, exist_ok=True)
-        self.stream = (self.folder / self.filename).open('a+b')
+        lock_path = self.folder / self.filename
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            self.stream = lock_path.open('a+b')
+        except OSError as exc:
+            raise _contextual_upload_lock_error(exc, 'создать файл блокировки', lock_path) from exc
         lock_attempted = False
         try:
             self.stream.seek(0)
@@ -322,7 +353,7 @@ class UploadPortLock:
                 self.stream = None
             if lock_attempted and _is_upload_lock_contention(exc):
                 raise ValueError('Адрес %s уже используется другим окном редактора для прошивки.' % self.address) from exc
-            raise
+            raise _contextual_upload_lock_error(exc, 'заблокировать адрес', lock_path) from exc
         except BaseException:
             try:
                 self.stream.close()
@@ -335,11 +366,30 @@ class UploadPortLock:
         if self.stream:
             stream = self.stream
             self.stream = None
+            lock_path = self.folder / self.filename
+            operation_error = None
             try:
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError as exc:
+                operation_error = exc
             finally:
-                stream.close()
+                try:
+                    stream.close()
+                except OSError as exc:
+                    operation_error = operation_error or exc
+            if operation_error:
+                raise _contextual_upload_lock_error(operation_error, 'освободить блокировку', lock_path) from operation_error
+
+
+def _contextual_upload_lock_error(exc, operation, lock_path):
+    """Add localized operation context while retaining errno/winerror."""
+    message = 'Не удалось %s для адреса/файла %s' % (operation, lock_path)
+    wrapped = OSError(getattr(exc, 'errno', None), message, str(lock_path))
+    winerror = getattr(exc, 'winerror', None)
+    if winerror is not None:
+        wrapped.winerror = winerror
+    return wrapped
 
 
 def _is_upload_lock_contention(exc):

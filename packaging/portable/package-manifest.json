@@ -1,0 +1,90 @@
+{
+  "name": "FLProg IDE",
+  "version": "0.18.2",
+  "cache_maintenance": {
+    "automatic": "Prune build/shared-inputs profiles older than 30 days or above the configured limit. Keep at least the newest 3 and skip locked profiles. Remove abandoned upload/export staging folders after 7 days.",
+    "profile_cache_limit_mib": {"default": 1024, "min": 64, "max": 65536},
+    "total_cache_limit_mib": {"default": 0, "disabled": 0, "min": 64, "max": 65536, "keep_newest_per_category": 3},
+    "manual": "Settings > Build shows cache size and offers confirmed removal of compiler and retained sketch caches in AppData."
+  },
+  "platform": "Windows x64",
+  "editor_entry": "FLP2-Editor.bat",
+  "handoff_entry": "FLP2.bat",
+  "flprog_menu_entry": "start.bat",
+  "includes": [
+    "FLProg IDE editor",
+    "Arduino CLI build engine",
+    "Python and Tk",
+    "Arduino builtin tools",
+    "STM32CubeProgrammer CLI 2.16.0",
+    "source-pinned recovery assets",
+    "Espressif owner-provisioning tools"
+  ],
+  "stm32": {
+    "methods": [
+      "ST-Link SWD",
+      "ROM UART 8E1",
+      "USB DFU",
+      "FLProg OTA TCP"
+    ],
+    "drivers": "included; manual installation only",
+    "hardware_upload": "not performed"
+  },
+  "builtin_tools": [
+    {
+      "name": "ctags",
+      "version": "5.8-arduino11"
+    },
+    {
+      "name": "dfu-discovery",
+      "version": "0.1.2"
+    },
+    {
+      "name": "mdns-discovery",
+      "version": "1.0.12"
+    },
+    {
+      "name": "mdns-discovery",
+      "version": "1.1.0"
+    },
+    {
+      "name": "serial-discovery",
+      "version": "1.4.3"
+    },
+    {
+      "name": "serial-discovery",
+      "version": "1.5.2"
+    },
+    {
+      "name": "serial-monitor",
+      "version": "0.15.0"
+    }
+  ],
+  "external": [
+    "board packages and toolchains",
+    "FLProg and Arduino libraries"
+  ],
+  "owner_access": {
+    "status": "experimental; hardware protection unknown until device evidence",
+    "runtime": "staged; experimental; recovery operations require a manually prepared trusted service",
+    "python": "3.14.10; OpenSSL 3.5.9",
+    "dependencies": [
+      "cryptography==50.0.2",
+      "cffi==2.1.1",
+      "pycparser==3.12"
+    ],
+    "dependency_provenance": "Pinned wheel RECORD hashes checked before staging; runtime files restricted to official distribution manifest",
+    "sdk": "staged; experimental; hardware validation pending",
+    "serial_transport": "pyserial 3.5; PyPI wheel SHA-256 c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0; selected runtime modules pinned to wheel RECORD; UART manual only",
+    "device_operations": "local encrypted bundle preparation; separate explicit target probe/install; no auto-probe or auto-install"
+  },
+  "owner_provisioning": {
+    "status": "local bundle preparation and explicit manual target probe/install are available; hardware validation remains user-driven and unclaimed",
+    "public_assets": "staged; pinned public source files only; no generated bundle/session data",
+    "vendor_tools": "staged; exact Espressif binary/license allowlist with SHA-256 verification",
+    "security": "copy allowlists and pinned SHA-256 verification; secret-bearing bundles, PEM keys, identities and session outputs are excluded"
+  },
+  "base_archive_sha256": "2E5B4B00E40075576DE3BBD630F8AE45208C045A3144DA24E8642AF98B58863F",
+  "source_manifest": "SHA256SUMS.txt",
+  "board_info": "User-initiated identification and comparison with the project profile. Simulated hardware tests only. Unknown identity or capacity is not evidence of compatibility."
+}

@@ -9,7 +9,8 @@ from tkinter import messagebox, ttk
 from editor_widgets import PANEL, MUTED
 from editor_theme import FONT_SMALL, FONT_STRONG, CONTROL_GAP, center_dialog, dialog_header, dialog_footer, dialog_body
 from port_service import network_address, upload_speed
-from stm32_service import LABELS, board_profile, cube_cli, discover_cube, ota_info, stm32_target
+from stm32_service import (LABELS, board_profile, cube_cli, discover_cube,
+                           discover_uart, selected_device, ota_info, stm32_target)
 
 
 def remembered_preferences(preferences, mode, values):
@@ -190,9 +191,9 @@ class Stm32UploadDialog(tk.Toplevel):
         self.refresh_btn.configure(text='Проверить адрес OTA' if mode == 'stm32_ota' else 'Обновить список')
         hints = {
             'stm32_swd': 'Выбор по серийному номеру ST-Link. UR — подключение под сбросом, нужен NRST. Проверка записи обязательна.',
-            'stm32_uart': 'Переведите STM32 в системный загрузчик. Для F407 используются USART1/USART3, не UART6 PC6/PC7. UART-пины и BOOT проверяйте по модели MCU. После записи верните BOOT и нажмите RESET.',
+            'stm32_uart': 'Переведите STM32 в системный загрузчик. Для F407 используются USART1/USART3, не UART6 PC6/PC7. COM-порт определяет адаптер, но не уникальный экземпляр STM32; Cube повторно проверит адрес и Device ID непосредственно перед записью. Проверьте UART-пины и BOOT по модели MCU. После записи верните BOOT и нажмите RESET.',
             'stm32_dfu': 'Переведите плату в USB DFU. Выбор по серийному номеру, а не по порядку USB1/USB2. Нужен драйвер DFU. После записи выйдите из загрузчика и нажмите RESET.',
-            'stm32_ota': 'Наша FLProg STM32 OTA через W5500, обычно TCP 3233. Нужны установленный загрузчик и OTA-профиль. Проверка адреса читает FLPINFO?; прошивку не передаёт. Пароль не сохраняется.'}
+            'stm32_ota': 'Наша FLProg STM32 OTA через W5500, обычно TCP 3233. Нужны установленный загрузчик и OTA-профиль. Транспорт использует обычный TCP без шифрования: не передавайте конфиденциальный образ через ненадёжную сеть. Проверка адреса читает FLPINFO?; прошивку не передаёт. Пароль не сохраняется.'}
         self.hint.configure(text=hints[mode] + '\nПараметры сохраняются сразу. Время сборки и прошивки будет в журнале.')
         self.render()
         center_dialog(self, self.app)
@@ -281,6 +282,8 @@ class Stm32UploadDialog(tk.Toplevel):
                 raise ValueError('Сначала выберите OTA-профиль STM32 в параметрах платы.')
             if target['protocol'] != 'stm32_ota':
                 cube_cli()
+                if target['protocol'] == 'stm32_uart':
+                    selected_device(discover_uart(), target)
         except (ValueError, OSError) as exc:
             messagebox.showerror('Прошивка STM32', str(exc), parent=self)
             return

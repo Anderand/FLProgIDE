@@ -1,6 +1,7 @@
 """Nonblocking USB/OTA selection before a user-requested firmware upload."""
 import queue
 import hashlib
+import copy
 import shutil
 import threading
 import tkinter as tk
@@ -141,7 +142,10 @@ class UploadDialog(tk.Toplevel):
             speed = upload_speed(None if text == BOARD_SPEED else text)
         except ValueError:
             return
-        profiles = self.app.config_data.setdefault('upload_profiles', {}).setdefault(self.base, {})
+        settings = self.app.config_data
+        had_profiles = 'upload_profiles' in settings
+        old_profiles = copy.deepcopy(settings.get('upload_profiles'))
+        profiles = settings.setdefault('upload_profiles', {}).setdefault(self.base, {})
         previous = self.app.config_data.get('upload_targets', {}).get(self.base, {})
         fallback = previous if previous.get('protocol', 'serial') == 'serial' else {}
         serial = dict(profiles.get('serial', fallback))
@@ -149,7 +153,12 @@ class UploadDialog(tk.Toplevel):
             return
         serial['speed'] = speed
         profiles['serial'] = public_target(serial)
-        self.app.persist()
+        if self.app.persist() is False:
+            if had_profiles:
+                settings['upload_profiles'] = old_profiles
+            else:
+                settings.pop('upload_profiles', None)
+            self.status.configure(text='Скорость действует в текущем окне; сохранить настройки не удалось.')
 
     def change_mode(self, _event=None):
         protocol = self.mode_values[self.mode.get()]
@@ -340,11 +349,28 @@ class UploadDialog(tk.Toplevel):
             messagebox.showerror('Прошивка контроллера', str(exc), parent=self)
             return
         saved = public_target(target)
-        profiles = self.app.config_data.setdefault('upload_profiles', {}).setdefault(self.base, {})
+        settings = self.app.config_data
+        had_profiles = 'upload_profiles' in settings
+        old_profiles = copy.deepcopy(settings.get('upload_profiles'))
+        profiles = settings.setdefault('upload_profiles', {}).setdefault(self.base, {})
         profiles[protocol] = saved
         profiles['mode'] = protocol
-        self.app.config_data.setdefault('upload_targets', {})[self.base] = saved
-        self.app.persist()
+        targets = self.app.config_data.setdefault('upload_targets', {})
+        had_target = self.base in targets
+        old_target = copy.deepcopy(targets.get(self.base))
+        targets[self.base] = saved
+        if self.app.persist() is False:
+            if had_profiles:
+                settings['upload_profiles'] = old_profiles
+            else:
+                settings.pop('upload_profiles', None)
+            if had_target:
+                targets[self.base] = old_target
+            else:
+                targets.pop(self.base, None)
+            append_output = getattr(self.app, 'append_output', None)
+            if callable(append_output):
+                append_output('Предупреждение: настройки передачи не сохранены; выбранная загрузка продолжится с текущими параметрами.\n', 'error')
         self.close()
         self.app.start_build('upload', upload=target, firmware_package=self.firmware_package)
 
@@ -477,7 +503,7 @@ class Uf2TransferDialog(tk.Toplevel):
         self.path_label = app.label(body, str(self.image), font=FONT_SMALL, fg=MUTED,
                                     wraplength=700, justify='left')
         self.path_label.pack(anchor='w', fill='x', pady=(3, 10))
-        app.label(body, 'Если диск не найден: отключите плату, зажмите BOOTSEL и подключите USB. Дождитесь появления загрузочного диска, затем нажмите «Повторить поиск». COM-порт не требуется.',
+        app.label(body, 'Передача подтверждает запись файла через файловый API, но не запуск программы. Если том не сообщает серийный номер, передача блокируется. BOOTSEL подтверждает семейство, но не уникальный экземпляр платы. Если диск не найден: зажмите BOOTSEL и нажмите «Повторить поиск». COM-порт не требуется.',
                   font=FONT_SMALL, fg=MUTED, wraplength=700, justify='left').pack(anchor='w', fill='x', pady=(0, 12))
         row = tk.Frame(body, bg=PANEL)
         row.pack(fill='x')
@@ -583,6 +609,7 @@ class Uf2TransferDialog(tk.Toplevel):
         self._start_task('discover', discover_uf2_drives)
 
     def _render_drives(self, drives):
+        previous = self.drive_by_label.get(self.drive_value.get())
         self.drives = list(drives)
         labels = []
         self.drive_by_label = {}
@@ -594,7 +621,13 @@ class Uf2TransferDialog(tk.Toplevel):
             labels.append(label)
             self.drive_by_label[label] = drive
         self.drive_box.configure(values=labels)
-        if len(labels) == 1:
+        if previous:
+            retained = self.drive_by_label.get(self.drive_value.get())
+            if (not retained or not previous.get('volume_serial') or
+                    retained.get('volume_serial') != previous.get('volume_serial') or
+                    str(retained.get('board_id', '')).casefold() != str(previous.get('board_id', '')).casefold()):
+                self.drive_value.set('')
+        elif len(labels) == 1:
             self.drive_value.set(labels[0])
         elif self.drive_value.get() not in self.drive_by_label:
             self.drive_value.set('')

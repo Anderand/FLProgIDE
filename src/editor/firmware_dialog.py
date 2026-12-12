@@ -1,11 +1,15 @@
 """Local firmware package, memory policy, OTA, and protection information UI."""
 import json
+import copy
+import queue
+import threading
 import webbrowser
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 
-from firmware_manager import resolve_profile, memory_plan, inspect_package, protection_summary
+from firmware_manager import (resolve_profile, memory_plan, inspect_package_pair,
+                              protection_summary)
 from owner_access_dialog import OwnerAccessPanel
 from editor_widgets import PANEL, MUTED, ACCENT, FG, BG
 from editor_theme import (FONT_SMALL, FONT_STRONG, FONT_HEADING, CONTROL_GAP,
@@ -39,6 +43,19 @@ def set_memory_policy(settings, fqbn, value, package_maximum=None):
         raise ValueError('Предел редактора не может превышать максимум пакета платы (%d байт).' % int(package_maximum))
     policies[fqbn] = {'maximum_size': maximum}
     return maximum
+
+
+def memory_policy_snapshot(settings):
+    return ('firmware_memory_policies' in settings,
+            copy.deepcopy(settings.get('firmware_memory_policies')))
+
+
+def restore_memory_policy(settings, snapshot):
+    present, value = snapshot
+    if present:
+        settings['firmware_memory_policies'] = copy.deepcopy(value)
+    else:
+        settings.pop('firmware_memory_policies', None)
 
 
 def protection_rows(summary):
@@ -97,6 +114,9 @@ class FirmwareManagerDialog(tk.Toplevel):
         self.package_result = None
         self.ota_result = None
         self._package_revalidate_job = None
+        self._package_validation_generation = 0
+        self._package_events = queue.Queue()
+        self._package_poll_job = self.after(100, self._poll_package_validation)
         self.policy = policy_for(app.config_data, self.fqbn)
         self.profile = resolve_profile(app.config_data['arduino_cli'], app.config_data['cli_config'],
                                        self.fqbn, app.project)
@@ -374,20 +394,65 @@ class FirmwareManagerDialog(tk.Toplevel):
         folder = filedialog.askdirectory(parent=self, title='Выберите папку экспорта FLP2')
         if not folder:
             return
+        self._start_package_validation(folder, revalidation=False)
+
+    def _start_package_validation(self, folder, revalidation=True):
+        if not self._context_matches():
+            self.status.configure(text='Изменились проект или плата. Закройте окно и откройте его снова.')
+            return
+        self._package_validation_generation += 1
+        generation = self._package_validation_generation
+        folder = str(Path(folder).absolute())
+        self.package_folder_candidate = folder
+        self.selected_package = None
+        self.package_result = None
+        self.ota_result = None
+        self.wired_button.configure(state='disabled')
+        self.package_label.configure(text='Проверяю экспорт…')
+        self.status.configure(text='Сверяю файлы экспорта…')
+        profile, policy = copy.deepcopy(self.profile), copy.deepcopy(self.policy)
+        fqbn, project = self.fqbn, self.project_snapshot
+        def worker():
+            try:
+                payload = ('ok', inspect_package_pair(folder, profile, policy))
+            except Exception as exc:
+                payload = ('error', str(exc))
+            self._package_events.put((generation, folder, fqbn, project, payload))
         try:
-            result = inspect_package(folder, self.profile, self.policy, mode='wired')
-        except (OSError, ValueError) as exc:
+            threading.Thread(target=worker, name='firmware-package-check', daemon=True).start()
+        except Exception as exc:
+            self._finish_package_validation(('error', str(exc)), folder)
+
+    def _poll_package_validation(self):
+        if not self.winfo_exists():
+            return
+        while True:
+            try:
+                generation, folder, fqbn, project, payload = self._package_events.get_nowait()
+            except queue.Empty:
+                break
+            if (generation != self._package_validation_generation or
+                    folder != self.package_folder_candidate or fqbn != self.fqbn or
+                    project != self.project_snapshot or not self._context_matches()):
+                continue
+            self._finish_package_validation(payload, folder)
+        self._package_poll_job = self.after(100, self._poll_package_validation)
+
+    def _finish_package_validation(self, payload, folder):
+        if payload[0] != 'ok':
             self.package_result = None
             self.ota_result = None
             self.selected_package = None
             self.package_folder_candidate = None
             self.package_label.configure(text='Экспорт не принят')
             self.wired_button.configure(state='disabled')
-            self._set_text(self.file_summary, str(exc))
+            self._set_text(self.file_summary, str(payload[1]))
             self.status.configure(text='Экспорт отклонён')
+            self._refresh_ota_text()
             return
+        result, network_result = payload[1]
         self.package_result = result
-        self.ota_result = None
+        self.ota_result = network_result
         self.package_folder_candidate = result.get('package_dir') if result.get('ok') else None
         transport_supported = bool((result.get('transport') or {}).get('supported'))
         self.selected_package = result.get('package_dir') if result.get('ok') and transport_supported else None
@@ -417,21 +482,8 @@ class FirmwareManagerDialog(tk.Toplevel):
         if self.package_result.get('fqbn') != self.fqbn:
             self.status.configure(text='FQBN экспорта не совпадает с текущей платой')
             return
-        try:
-            checked = inspect_package(self.package_folder_candidate, self.profile, self.policy, mode='wired')
-        except (OSError, ValueError) as exc:
-            self.status.configure(text='Пакет больше не проходит проверку: ' + str(exc))
-            self.selected_package = None
-            self.wired_button.configure(state='disabled')
-            return
-        if not checked.get('ok') or not (checked.get('transport') or {}).get('supported'):
-            self.package_result = checked
-            self.selected_package = None
-            self.wired_button.configure(state='disabled')
-            self.status.configure(text='Пакет больше не проходит проверку')
-            return
-        self.package_result = checked
-        self.selected_package = checked.get('package_dir')
+        # The operation worker repeats full manifest/hash checks immediately
+        # before programming; keep the UI responsive on large exports.
         self.app.start_upload(firmware_package=self.selected_package, auto_discover=False)
 
     def open_ota_dialog(self):
@@ -443,16 +495,9 @@ class FirmwareManagerDialog(tk.Toplevel):
             return
         package = self.package_folder_candidate if self.package_result and self.package_result.get('ok') else None
         if package:
-            try:
-                network_result = inspect_package(package, self.profile, self.policy, mode='network')
-            except (OSError, ValueError) as exc:
-                self.ota_result = None
-                self._refresh_ota_text()
-                self.status.configure(text='Пакет нельзя использовать для OTA: ' + str(exc))
-                return
-            self.ota_result = network_result
-            self._refresh_ota_text()
-            if not network_result.get('ok') or not (network_result.get('transport') or {}).get('supported'):
+            network_result = self.ota_result
+            if (not network_result or not network_result.get('ok') or
+                    not (network_result.get('transport') or {}).get('supported')):
                 self.status.configure(text='Пакет не прошёл проверку OTA или для него нет совместимого транспорта')
                 self.book.select(self.tabs['OTA'].master)
                 return
@@ -463,17 +508,22 @@ class FirmwareManagerDialog(tk.Toplevel):
             self.status.configure(text='Изменились проект или плата. Закройте окно и откройте его снова.')
             return
         self._cancel_package_revalidation()
+        snapshot = memory_policy_snapshot(self.app.config_data)
         try:
             maximum = set_memory_policy(self.app.config_data, self.fqbn, self.maximum_var.get(),
                                         self.plan.get('package_maximum') if self.plan.get('limit_known') else None)
         except ValueError as exc:
             messagebox.showerror('Память приложения', str(exc), parent=self)
             return
+        if self.app.persist() is False:
+            restore_memory_policy(self.app.config_data, snapshot)
+            self.status.configure(text='Предел не сохранён; используется последнее сохранённое значение.')
+            self._schedule_package_revalidation()
+            return
         self.policy = policy_for(self.app.config_data, self.fqbn)
         self.plan = memory_plan(self.profile, self.policy)
         self.policy_error = None
         self._revalidate_selected_package()
-        self.app.persist()
         self._refresh_memory_text()
         self.status.configure(text='Предел сохранён для полного FQBN: ' + self.fqbn if maximum else 'Предел пакета используется для полного FQBN: ' + self.fqbn)
 
@@ -481,6 +531,8 @@ class FirmwareManagerDialog(tk.Toplevel):
         if not self._context_matches():
             return
         self._invalidate_selected_package()
+        snapshot = memory_policy_snapshot(self.app.config_data)
+        old_policy, old_plan, old_error = self.policy, self.plan, self.policy_error
         text = self.maximum_var.get().strip()
         if not text:
             # Clearing the override restores the package limit immediately.
@@ -489,7 +541,13 @@ class FirmwareManagerDialog(tk.Toplevel):
                 self.policy = {}
                 self.plan = memory_plan(self.profile, self.policy)
                 self.policy_error = None
-                self.app.persist()
+                if self.app.persist() is False:
+                    restore_memory_policy(self.app.config_data, snapshot)
+                    self.policy, self.plan, self.policy_error = old_policy, old_plan, old_error
+                    self.status.configure(text='Предел не сохранён; используется последнее сохранённое значение.')
+                    self._refresh_memory_text()
+                    self._schedule_package_revalidation()
+                    return
                 self._refresh_memory_text()
                 self._schedule_package_revalidation()
             except ValueError:
@@ -503,12 +561,19 @@ class FirmwareManagerDialog(tk.Toplevel):
         self.policy = policy_for(self.app.config_data, self.fqbn)
         self.plan = memory_plan(self.profile, self.policy)
         self.policy_error = None
-        self.app.persist()
+        if self.app.persist() is False:
+            restore_memory_policy(self.app.config_data, snapshot)
+            self.policy, self.plan, self.policy_error = old_policy, old_plan, old_error
+            self.status.configure(text='Предел не сохранён; используется последнее сохранённое значение.')
+            self._refresh_memory_text()
+            self._schedule_package_revalidation()
+            return
         self._refresh_memory_text()
         self.status.configure(text='Предел сохранён для полного FQBN: ' + self.fqbn)
         self._schedule_package_revalidation()
 
     def _invalidate_selected_package(self):
+        self._package_validation_generation += 1
         if not self.package_folder_candidate:
             return
         self.selected_package = None
@@ -543,19 +608,7 @@ class FirmwareManagerDialog(tk.Toplevel):
         self._cancel_package_revalidation()
         if not self.package_folder_candidate:
             return
-        try:
-            self.package_result = inspect_package(self.package_folder_candidate, self.profile, self.policy, mode='wired')
-        except (OSError, ValueError):
-            self.package_result = None
-        wired = self.package_result or {}
-        self.selected_package = wired.get('package_dir') if wired.get('ok') and (wired.get('transport') or {}).get('supported') else None
-        self.wired_button.configure(state='normal' if self.selected_package else 'disabled')
-        self.package_label.configure(text=str(self.selected_package or 'Экспорт больше не проходит проверку'))
-        try:
-            self.ota_result = inspect_package(self.package_folder_candidate, self.profile, self.policy, mode='network')
-        except (OSError, ValueError):
-            self.ota_result = None
-        self._refresh_ota_text()
+        self._start_package_validation(self.package_folder_candidate, revalidation=True)
 
     def open_board_settings(self):
         self.close()
@@ -586,6 +639,13 @@ class FirmwareManagerDialog(tk.Toplevel):
 
     def close(self):
         self._cancel_package_revalidation()
+        self._package_validation_generation += 1
+        if self._package_poll_job:
+            try:
+                self.after_cancel(self._package_poll_job)
+            except tk.TclError:
+                pass
+            self._package_poll_job = None
         if getattr(self.app, 'firmware_manager', None) is self:
             self.app.firmware_manager = None
         self.grab_release()

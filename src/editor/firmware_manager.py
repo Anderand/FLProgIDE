@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import ast
+import copy
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from board_service import BoardService, split_fqbn
 from shared_build_cache import regular_files
 from uf2_service import UF2_ABSOLUTE_FAMILY_ID, parse_uf2_data
+from firmware_hash import read_hashed_file, sha256_file
 
 
 STM32_OTA = {
@@ -49,7 +51,7 @@ def _board_properties(cli, config, fqbn):
     base, selected = split_fqbn(fqbn)
     vendor, arch, board = base.split(':')
     service = BoardService(cli, config, Path(config).parent)
-    platform = service.installed_platforms().get(vendor + ':' + arch)
+    platform = service._installed_platform(vendor, arch)
     if not platform:
         return None, None, None
     raw = {}
@@ -591,9 +593,10 @@ def _parse_uf2(data, allow_absolute_block=False):
             'absolute_block': parsed['absolute_block']}
 
 
-def _artifact_measure(path, profile):
+def _artifact_measure(path, profile, data=None):
     path = Path(path)
-    data = path.read_bytes()
+    if data is None:
+        data = path.read_bytes()
     suffix = path.suffix.casefold()
     if suffix == '.hex':
         measure = _parse_hex(data)
@@ -794,17 +797,25 @@ def inspect_package(folder, profile, policy=None, mode='wired'):
     if set(expected) != set(existing):
         raise ValueError('Состав файлов изменился после экспорта.')
     files, roles = [], []
+    artifact_measures = {}
     for name, item in sorted(expected.items()):
         path = existing[name]
-        data = path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if len(data) != item.get('size') or digest != item.get('sha256'):
-            raise ValueError('Файл изменён после экспорта: ' + name)
         role = _role(name)
-        record = {'path': str(path), 'size': len(data), 'sha256': digest,
+        if role == 'application':
+            data, size, digest = read_hashed_file(path)
+        else:
+            size, digest = sha256_file(path)
+            data = None
+        if size != item.get('size') or digest != item.get('sha256'):
+            raise ValueError('Файл изменён после экспорта: ' + name)
+        record = {'path': str(path), 'size': size, 'sha256': digest,
                   'extension': Path(name).suffix.lower(), 'role': role}
         files.append(record)
         roles.append(dict(record, path=name))
+        if role == 'application':
+            artifact_measures[name] = _artifact_measure(path, profile, data=data)
+            data = None
+            data = None
     _validate_esp_partitions(folder, manifest, profile, roles)
     memory = memory_plan(profile, policy)
     applications = [item for item in roles if item['role'] == 'application']
@@ -824,10 +835,10 @@ def inspect_package(folder, profile, policy=None, mode='wired'):
     if profile['architecture'] in ('esp32', 'esp8266') and application['extension'] != '.bin':
         raise ValueError('Для безопасной загрузки ESP требуется BIN приложения.')
     limit = memory['effective_maximum']
-    measured = {}
+    measured = {candidate['path']: artifact_measures[candidate['path']]
+                for candidate in applications}
     for candidate in applications:
-        measure = _artifact_measure(folder / candidate['path'], profile)
-        measured[candidate['path']] = measure
+        measure = measured[candidate['path']]
         if limit is not None and measure['size'] > limit:
             raise ValueError('Размер приложения %d байт превышает предел %d байт.' % (measure['size'], limit))
         start = measure.get('address')
@@ -874,9 +885,40 @@ def inspect_package(folder, profile, policy=None, mode='wired'):
     transport = {'supported': True, 'kind': ('network-ota' if mode == 'network' else
         'stm32-cube' if profile['architecture'] == 'stm32' else 'arduino-cli')}
     return {'ok': True, 'fqbn': profile['fqbn'], 'mode': mode, 'package_dir': str(folder),
-            'files': files, 'application': {'path': application['path'], 'size': measure['size'],
+            'files': files, 'application': {'path': application['path'], 'role': application['role'], 'size': measure['size'],
                 'sha256': application['sha256'], **measure}, 'validation': {'errors': [], 'warnings': memory['warnings']},
             'memory': memory, 'transport': transport, 'manifest': manifest}
+
+
+def inspect_package_pair(folder, profile, policy=None):
+    """Verify one immutable package snapshot once, then assess wired and OTA modes."""
+    wired = inspect_package(folder, profile, policy, mode='wired')
+    network = copy.deepcopy(wired)
+    network['mode'] = 'network'
+    architecture = profile.get('architecture')
+    application = network.get('application') or {}
+    ota = (profile.get('memory') or {}).get('ota') or {}
+    error = None
+    if architecture in ('esp32', 'esp8266'):
+        if application.get('role') == 'merged_image':
+            error = 'Полный merged-образ нельзя передавать как OTA-приложение.'
+        elif architecture == 'esp32' and (not ota.get('known') or not ota.get('supported')):
+            error = 'Выбранная таблица разделов не подтверждает два OTA-слота.'
+        elif ota.get('capacity') is not None and application.get('size', 0) > ota['capacity']:
+            error = 'Приложение не помещается в OTA-слот.'
+    elif architecture == 'stm32':
+        if not ota.get('supported'):
+            error = 'Для выбранного FQBN нет подтверждённого FLProg STM32 OTA профиля.'
+        elif application.get('size', 0) > ota.get('capacity', 0):
+            error = 'STM32 BIN превышает исходный размер OTA-слота.'
+    else:
+        error = 'Для этой архитектуры OTA-транспорт не реализован.'
+    network['transport'] = {'supported': error is None,
+                            'kind': 'network-ota' if error is None else None}
+    if error:
+        network['ok'] = False
+        network['validation'] = dict(network.get('validation') or {}, errors=[error])
+    return wired, network
 
 
 def protection_summary(profile):

@@ -15,9 +15,9 @@ import time
 import uuid
 from pathlib import Path
 from deployment import app_data_root, configure_temporary_directory
-from shared_build_cache import BuildCancelled, SharedBuildWorkspace, build_identity
+from shared_build_cache import BuildActivityLock, BuildCancelled, SharedBuildWorkspace, build_identity
 from port_service import upload_target, UploadPortLock, public_target, redact_upload_text, upload_command
-from board_service import split_fqbn
+from board_service import BoardService, split_fqbn
 from firmware_export import create_staging, publish_payload
 from firmware_manager import resolve_profile, memory_plan, inspect_package, validate_build_output
 from owned_process import spawn_owned_process, terminate_owned_tree, close_owned_tree
@@ -28,6 +28,46 @@ DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?:\s*(fatal error|error|warning|
 EMPTY_OLED_SETVALUE_CALL = re.compile(
     r"\boled_fld_[A-Za-z][A-Za-z0-9]*_\d+\s*\.\s*setValue\s*\(\s*\)")
 NON_CODE = re.compile(r'//[^\r\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.DOTALL)
+NETWORK_WIFI_TYPE = re.compile(r"\bFLProgOnBoardWifiInterface\b")
+NETWORK_WIRED_TYPE = re.compile(r"\b(?:FLProgWiznetInterface|FLProgRmiiInterface)\b")
+NETWORK_AMBIGUOUS_TYPE = re.compile(r"\bFLProgNetworkInterface\b")
+NETWORK_OTA_TOKEN = re.compile(r"\b(?:FLProgOTA|FLProgNetworkOta(?:Wiznet|Stm32Wiznet)?|FLProgOtaUniversalBlock|ArduinoOTA)\b")
+NETWORK_EXTRA_FLAGS_PROPERTY = re.compile(r"(?:^|\.)compiler\.cpp\.extra_flags\s*=(.*)$")
+MAX_OTA_PASSWORD_BYTES = 4096
+
+
+def spawn_upload_process(arguments, password=None, **popen_options):
+    """Spawn an upload command, sending an optional OTA password only via stdin."""
+    if not password:
+        return spawn_owned_process(arguments, popen_factory=subprocess.Popen, **popen_options)
+    payload = password.encode('utf-8')
+    if len(payload) > MAX_OTA_PASSWORD_BYTES or any(char in password for char in ('\0', '\r', '\n')):
+        raise ValueError('Пароль OTA не прошёл проверку безопасного канала.')
+    popen_options['stdin'] = subprocess.PIPE
+    popen_options['text'] = True
+    popen_options['encoding'] = 'utf-8'
+    process = spawn_owned_process(arguments, popen_factory=subprocess.Popen, **popen_options)
+    try:
+        process.stdin.write(password)
+        process.stdin.flush()
+        process.stdin.close()
+        return process
+    except Exception:
+        try:
+            if process.stdin and not process.stdin.closed:
+                process.stdin.close()
+        except Exception:
+            pass
+        try:
+            terminate_owned_tree(process)
+        except Exception:
+            pass
+        close_owned_tree(process)
+        try:
+            process.wait(timeout=2)
+        except Exception:
+            pass
+        raise RuntimeError('Не удалось безопасно передать пароль OTA дочернему процессу.')
 
 
 def _mask_non_code(text):
@@ -52,6 +92,120 @@ def find_empty_setvalue_calls(sketch):
         for match in EMPTY_OLED_SETVALUE_CALL.finditer(code):
             findings.append({'path': str(source), 'line': code.count('\n', 0, match.start()) + 1})
     return findings, len(sources)
+
+
+def select_network_build_properties(project, fqbn, library_roots=()):
+    """Infer only explicit FLProg network features; ambiguous inputs keep defaults."""
+    result = {'profile': None, 'ota': None}
+    try:
+        base, _options = split_fqbn(fqbn)
+        package, architecture, _board = base.split(':', 2)
+    except (AttributeError, ValueError):
+        return result
+    if architecture not in ('esp32', 'esp8266') or package != architecture:
+        return result
+    root = Path(project)
+    if root.is_file():
+        root = root.parent
+    if not root.is_dir():
+        return result
+    try:
+        sources = []
+        total_bytes = 0
+        scan_roots = [(root, True)] + [(Path(value).resolve(), False) for value in library_roots]
+        seen_roots = set()
+        seen_sources = set()
+        for scan_root, project_root in scan_roots:
+            scan_root = scan_root.resolve()
+            root_key = os.path.normcase(str(scan_root))
+            if root_key in seen_roots:
+                continue
+            seen_roots.add(root_key)
+            if not scan_root.is_dir() or scan_root.is_symlink() or getattr(scan_root.lstat(), 'st_file_attributes', 0) & 0x400:
+                return result
+            for parent, directories, names in os.walk(str(scan_root), followlinks=False):
+                parent_path = Path(parent)
+                kept = []
+                for name in directories:
+                    child = parent_path / name
+                    if project_root and name.casefold() in ('libraries', 'build', '.git', '__pycache__'):
+                        continue
+                    if child.is_symlink() or getattr(child.lstat(), 'st_file_attributes', 0) & 0x400:
+                        continue
+                    kept.append(name)
+                directories[:] = kept
+                for name in names:
+                    path = parent_path / name
+                    if path.suffix.casefold() not in ('.h', '.hpp', '.cpp', '.cc', '.ino'):
+                        continue
+                    if path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0) & 0x400:
+                        continue
+                    path_key = os.path.normcase(str(path.resolve()))
+                    if path_key in seen_sources:
+                        continue
+                    seen_sources.add(path_key)
+                    total_bytes += path.stat().st_size
+                    if len(sources) >= 256 or total_bytes > 8 * 1024 * 1024:
+                        return result
+                    sources.append(path)
+        code = '\n'.join(_mask_non_code(path.read_text(encoding='utf-8-sig', errors='replace')) for path in sources)
+    except OSError:
+        return result
+    has_wifi = NETWORK_WIFI_TYPE.search(code) is not None
+    has_wired = NETWORK_WIRED_TYPE.search(code) is not None
+    has_ambiguous = NETWORK_AMBIGUOUS_TYPE.search(code) is not None
+    has_ota = NETWORK_OTA_TOKEN.search(code) is not None
+    if has_wifi or has_wired or has_ambiguous:
+        result['profile'] = 1 if has_wifi and not has_wired and not has_ambiguous else 0
+        result['ota'] = 1 if has_ota else 0
+    elif has_ota:
+        result['ota'] = 1
+    return result
+
+
+def _network_extra_flags_are_empty(config, fqbn):
+    try:
+        base, _options = split_fqbn(fqbn)
+        vendor, architecture, _board = base.split(':', 2)
+        service = BoardService('', config, Path(config).parent / 'unused-logs')
+        platform = service._installed_platform(vendor, architecture)
+        if not platform:
+            return False
+        folder = platform['folder']
+        for path in (folder / 'platform.txt', folder / 'platform.local.txt', folder / 'boards.txt', folder / 'boards.local.txt'):
+            if not path.is_file():
+                continue
+            for line in path.read_text(encoding='utf-8-sig', errors='replace').splitlines():
+                stripped = line.strip()
+                match = NETWORK_EXTRA_FLAGS_PROPERTY.search(stripped) if stripped and not stripped.startswith('#') else None
+                if match and match.group(1).split('#', 1)[0].strip():
+                    return False
+        return True
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def add_network_build_properties(command, network):
+    """Insert inferred flags before the final sketch path, keeping it last."""
+    defines = []
+    if network.get('profile') is not None:
+        defines.append('-DFLPROG_NETWORK_BUILD_PROFILE=%d' % network['profile'])
+    if network.get('ota') is not None:
+        defines.append('-DFLPROG_NETWORK_COMPILE_OTA=%d' % network['ota'])
+    if defines:
+        command[-1:-1] = ['--build-property', 'compiler.cpp.extra_flags=' + ' '.join(defines)]
+    return command
+
+
+def _prepare_rp2040_link(actual, fqbn, app_root, emit):
+    base, _options = split_fqbn(fqbn)
+    if base.split(':')[1].casefold() != 'rp2040':
+        return actual
+    from rp2040_link import prepare_rp2040_link
+    actual, link_note = prepare_rp2040_link(actual, app_root)
+    if link_note:
+        emit(str(link_note).rstrip('\r\n') + '\n')
+    return actual
 
 
 def diagnostic(line):
@@ -87,11 +241,90 @@ def format_failure_diagnostic(result):
     return '\n'.join(lines) + '\n'
 
 
+def _memory_classification(text):
+    """Classify a named linker region conservatively as flash, RAM or unknown."""
+    value = text.casefold()
+    if re.search(r"\b(?:ram|dram|iram|sram)\w*\b|data\s+section|секц(?:ия|ии)\s+данных|памят(?:ь|и)\s+данных|озу|оперативн", value):
+        return 'ram'
+    if re.search(r"\b(?:flash|irom|rom)\w*\b|text\s+section\s+exceeds\s+available\s+space\s+in\s+board|приложение\s+не\s+помещается\s+во\s+flash", value):
+        return 'flash'
+    return 'unknown'
+
+
+def _compiler_memory_overflow(lines):
+    """Return a classified linker overflow or per-line sketch-size overflow."""
+    overflow_re = re.compile(r"overflowed\s+by\s+([\d, ]+)\s*(?:bytes|байт)|превыш(?:ение|ает)[^\d]{0,30}([\d, ]+)\s*(?:bytes|байт)", re.I)
+    region_re = re.compile(r"region\s+['\"]([^'\"]+)['\"]", re.I)
+    for line in lines:
+        match = overflow_re.search(line)
+        if not match:
+            continue
+        amount_text = next((value for value in match.groups() if value), '')
+        amount = int(re.sub(r'\D', '', amount_text) or '0')
+        region = region_re.search(line)
+        classification = _memory_classification(region.group(1) if region else line)
+        return {'kind': classification, 'bytes': amount}
+
+    sketch_patterns = (
+        re.compile(r"Sketch uses\s+([\d, ]+)\s*bytes.*?Maximum is\s+([\d, ]+)\s*bytes", re.I),
+        re.compile(r"Скетч использует\s+([\d, ]+)\s*байт.*?(?:максимум(?:ум)?|всего доступно|доступно)\s+([\d, ]+)\s*байт", re.I),
+        re.compile(r"Использовано\s+([\d, ]+)\s*байт.*?Всего доступно\s+([\d, ]+)\s*байт", re.I),
+    )
+    for line in lines:
+        for pattern in sketch_patterns:
+            match = pattern.search(line)
+            if match and _memory_classification(line) != 'ram':
+                used, limit = (int(re.sub(r'\D', '', value) or '0') for value in match.groups())
+                if used > limit:
+                    return {'kind': 'flash', 'bytes': used - limit, 'used': used, 'limit': limit}
+    return None
+
+
+def _compiler_failure_note(lines, fallback=''):
+    """Add a localized hint for common CLI failures while retaining raw evidence."""
+    text = '\n'.join(lines)
+    lower = text.casefold()
+    if ('cannot open linker script file' in lower and 'memmap_default.ld' in lower and
+            'invalid argument' in lower):
+        main_error = next((line for line in lines
+                           if 'cannot open linker script file' in line.casefold() and
+                           'memmap_default.ld' in line.casefold() and
+                           'invalid argument' in line.casefold()), '')
+        return ('Компоновщик не смог открыть memmap_default.ld. Проверьте наличие файла и пути к кэшу '
+                'и пакету плат. Одна из возможных причин — символы, которые не поддерживает компоновщик.\n%s'
+                % main_error)
+    memory = _compiler_memory_overflow(lines)
+    if memory and memory['kind'] == 'flash':
+        if memory.get('used') is not None and memory.get('limit') is not None:
+            return 'Приложение превышает доступную Flash на %s байт. Всего доступно %s байт; проверьте разметку Flash.\n%s' % (memory['bytes'], memory['limit'], fallback or text)
+        return 'Переполнение памяти Flash: превышение на %s байт. Проверьте разметку Flash и размер приложения.\n%s' % (memory['bytes'], fallback or text)
+    if memory and memory['kind'] == 'ram':
+        return 'Переполнение памяти RAM: превышение на %s байт. Проверьте использование оперативной памяти.\n%s' % (memory['bytes'], fallback or text)
+    if memory:
+        return 'Переполнение неизвестной области памяти на %s байт. Проверьте сообщения компилятора и полный журнал.\n%s' % (memory['bytes'], fallback or text)
+    if _memory_classification(lower) == 'ram':
+        return 'Недостаточно оперативной памяти RAM. Проверьте потребление SRAM и секции данных.\n%s' % (fallback or text)
+    if ('text section exceeds available space in board' in lower or
+            'превышен размер приложения' in lower):
+        return 'Приложение не помещается во Flash платы. Проверьте разметку Flash и сообщения компилятора.\n%s' % (fallback or text)
+    if 'недостаточно места' in lower:
+        return 'Недостаточно места в области памяти. Проверьте тип области в сообщениях компилятора и полный журнал.\n%s' % (fallback or text)
+    if ('platform not found' in lower or re.search(r"platform .{0,80}not found", lower) or
+            'no installed platforms' in lower or 'missing core' in lower or 'платформа не найдена' in lower or
+            'ядро не установлено' in lower or 'не найден пакет платы' in lower):
+        return 'Не найдено установленное ядро для выбранной платы. Установите ядро или выберите другую плату.\n%s' % (fallback or text)
+    return fallback
+
+
 def _export_file_size(path):
     return Path(path).stat().st_size
 
 
 class BuildService:
+    @staticmethod
+    def _spawn_upload_process(arguments, password=None, **popen_options):
+        return spawn_upload_process(arguments, password=password, **popen_options)
+
     def __init__(self, events, log_dir):
         self.events = events
         self.log_dir = Path(log_dir).resolve()
@@ -219,19 +452,30 @@ class BuildService:
         if cancel_event is None:
             cancel_event = threading.Event()
         self._cancel_event = cancel_event
-        configure_temporary_directory()
         started = time.perf_counter()
         stamp = time.strftime("%Y%m%d-%H%M%S")
         result = {"kind": kind, "project": str(project) if project is not None else "", "code": -1,
                   "time": stamp, "seconds": 0.0, "log": "", "cancelled": False,
                   "failed_stage": "Подготовка", "failure_reason": "", "compiler_exit_code": None,
                   "compiler_errors": [], "source_diagnostics": {"stage": "Диагностика исходника",
-                  "status": "не выполнялась"}}
+                  "status": "не выполнялась"}, "stage_seconds": {}}
         if target:
             result['upload'] = public_target(target)
-        if target or kind in ('export', 'uf2'):
-            result['fqbn'] = command[command.index('--fqbn') + 1]
+        result['fqbn'] = command[command.index('--fqbn') + 1]
+        result['jobs'] = int(command[command.index('--jobs') + 1]) if '--jobs' in command else None
+        activity_lock = None
+        activity_entered = False
         try:
+            config_value = command[command.index('--config-file') + 1]
+            profile_key = {'configuration': os.path.normcase(os.path.abspath(config_value)),
+                           'fqbn': result['fqbn'],
+                           'properties': [command[index + 1] for index, value in enumerate(command[:-1])
+                                          if value == '--build-property']}
+            activity_lock = BuildActivityLock(self.log_dir.parent.parent / 'build', profile_key, cancel_event)
+            activity_lock.__enter__()
+            activity_entered = True
+            stage_started = time.perf_counter()
+            configure_temporary_directory()
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self._check_cancelled()
             log = self.log_dir / (stamp + "-" + uuid.uuid4().hex[:6] + "-" + kind + ".log")
@@ -247,6 +491,12 @@ class BuildService:
                         emit('Локальная библиотека проекта (--library): %s\n' % command[index + 1])
                 config = command[command.index('--config-file') + 1]
                 fqbn = command[command.index('--fqbn') + 1]
+                if project is not None and firmware_package is None:
+                    library_roots = [command[index + 1] for index, value in enumerate(command[:-1])
+                                     if value in ('--library', '--libraries') and index + 1 < len(command)]
+                    network = select_network_build_properties(project, fqbn, library_roots)
+                    if (network['profile'] is not None or network['ota'] is not None) and _network_extra_flags_are_empty(config, fqbn):
+                        add_network_build_properties(command, network)
                 app_root = self.log_dir.parent.parent.resolve()
                 profile = None
                 if target or kind in ('export', 'uf2'):
@@ -261,15 +511,23 @@ class BuildService:
                         cache_root = app_root / 'build/shared-inputs'
                     except ValueError:
                         pass
+                result['stage_seconds']['preparation'] = round(time.perf_counter() - stage_started, 3)
                 if cache_root and firmware_package is None:
+                    wait_started = time.perf_counter()
                     self._set_stage('cache_wait', 'Ожидание кэша сборки…')
+                else:
+                    wait_started = None
                 context = SharedBuildWorkspace(cache_root, build_identity(command), emit, cancel_event) if cache_root and firmware_package is None else nullcontext(None)
                 port_lock = UploadPortLock(self.log_dir.parent / 'upload-locks', target) if target else nullcontext()
                 with port_lock, context as workspace, ExitStack() as artifacts_context:
+                    if wait_started is not None:
+                        result['stage_seconds']['cache_wait'] = round(time.perf_counter() - wait_started, 3)
                     self._check_cancelled()
                     actual = list(command)
                     if workspace:
+                        sync_started = time.perf_counter()
                         cache = workspace.sync(project)
+                        result['stage_seconds']['synchronization'] = round(time.perf_counter() - sync_started, 3)
                         result['cache'] = cache
                         remap_project_library_arguments(actual, project, workspace.sketch)
                         actual[actual.index(str(project))] = str(workspace.sketch)
@@ -384,10 +642,10 @@ class BuildService:
                         artifacts = wrapper / 'payload'
                         artifacts.mkdir()
                         actual.extend(['--output-dir', str(artifacts)])
-                    def run_step(arguments):
+                    def run_step(arguments, password=None):
                         self._check_cancelled()
                         emit(subprocess.list2cmdline(arguments) + '\n\n')
-                        process = spawn_owned_process(arguments, popen_factory=subprocess.Popen, stdout=subprocess.PIPE,
+                        process = self._spawn_upload_process(arguments, password=password, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                         reader = None
@@ -419,8 +677,20 @@ class BuildService:
                                     stream.write(line)
                                     stream.flush()
                                     self.events.put(('output', workspace.display_line(line) if workspace else line))
-                                    if (': error:' in line.casefold() or ': fatal error:' in line.casefold() or
-                                            line.lstrip().casefold().startswith(('error:', 'fatal error:'))):
+                                    lowered = line.casefold()
+                                    if (': error:' in lowered or ': fatal error:' in lowered or
+                                            line.lstrip().casefold().startswith(('error:', 'fatal error:', 'ошибка:', 'фатальная ошибка:')) or
+                                            'text section exceeds available space in board' in lowered or
+                                            'overflowed by' in lowered or 'ядро не установлено' in lowered or
+                                            'sketch uses' in lowered or 'скетч использует' in lowered or
+                                            'всего доступно' in lowered or 'no platform' in lowered or
+                                            'platform not found' in lowered or
+                                            (('превышение' in lowered or 'превышает' in lowered) and 'байт' in lowered) or
+                                            'data section' in lowered or 'sram' in lowered or 'dram' in lowered or
+                                            'iram' in lowered or 'область памяти' in lowered or 'озу' in lowered):
+                                        result['compiler_errors'].append(line.strip())
+                                    elif ('cannot open linker script file' in lowered and
+                                          'memmap_default.ld' in lowered and 'invalid argument' in lowered):
                                         result['compiler_errors'].append(line.strip())
                                 if stream_closed:
                                     poll = getattr(process, 'poll', None)
@@ -455,18 +725,29 @@ class BuildService:
                         self._check_cancelled()
                         result['failed_stage'] = 'Компиляция'
                         self._set_stage('compiling', 'Компиляция…')
+                        actual = _prepare_rp2040_link(actual, fqbn, app_root, emit)
                         result['code'] = run_step(actual)
                         result['compiler_exit_code'] = result['code']
+                        result['compile_seconds'] = round(time.perf_counter() - compile_started, 3)
+                        result['stage_seconds']['compile'] = result['compile_seconds']
+                        if result['code'] != 0:
+                            result['failure_reason'] = _compiler_failure_note(
+                                result['compiler_errors'], 'Компилятор вернул код %s.' % result['code'])
+                            memory = _compiler_memory_overflow(result['compiler_errors'])
+                            if memory and memory['kind'] == 'flash':
+                                result['flash_overage_bytes'] = memory['bytes']
                         self._check_cancelled()
                     if kind in ('export', 'uf2') or not target:
                         self._enter_finalizing()
                     if result['code'] == 0 and firmware_package is None and (target or kind in ('export', 'uf2')):
+                        validation_started = time.perf_counter()
                         result['failed_stage'] = 'Проверка результата сборки'
                         mode = ('uf2' if kind == 'uf2' else
                                 'network' if target and target['protocol'] in ('network', 'stm32_ota') else 'wired')
                         validated = validate_build_output(artifacts, profile, memory_policy, mode,
                                                           Path(sketch).name if sketch is not None else None)
                         result['memory'] = validated['memory']
+                        result['stage_seconds']['validation'] = round(time.perf_counter() - validation_started, 3)
                         if kind == 'uf2':
                             result['uf2_family_id'] = validated['measure'].get('family_id')
                             result['uf2_absolute_block'] = bool(profile.get('uf2_absolute_block'))
@@ -478,8 +759,6 @@ class BuildService:
                     if target and result['code'] != 0:
                         self._enter_finalizing()
                     if target:
-                        if firmware_package is None:
-                            result['compile_seconds'] = round(time.perf_counter() - compile_started, 2)
                         emit('\nВремя сборки: %.2f с. Результат: %s.\n' % (result['compile_seconds'], 'УСПЕШНО' if result['code'] == 0 else 'ОШИБКА'))
                         if result['code'] == 0:
                             if not any(path.is_file() for path in artifacts.iterdir()):
@@ -505,24 +784,26 @@ class BuildService:
                                 else:
                                     arguments = upload_command(command[0], config,
                                         result['fqbn'], upload_sketch, artifacts, target, '--verbose' in command)
-                                    result['code'] = run_step(arguments)
+                                    ota_password = (target.get('password') if target['protocol'] == 'network' else None)
+                                    result['code'] = run_step(arguments, password=ota_password)
                             except Exception:
                                 result['code'] = -1
                                 raise
                             finally:
                                 result['upload_seconds'] = round(time.perf_counter() - upload_started, 2)
+                                result['stage_seconds']['upload'] = result['upload_seconds']
                                 upload_label = ('приёма OTA-образа' if target['protocol'] == 'stm32_ota' and result['code'] == 0
                                                 else 'операции OTA' if target['protocol'] == 'stm32_ota'
                                                 else 'прошивки')
                                 emit('\nВремя %s: %.2f с. Результат: %s.\n' %
                                      (upload_label, result['upload_seconds'], 'УСПЕШНО' if result['code'] == 0 else 'ОШИБКА'))
                     elif kind in ('export', 'uf2'):
-                        result['compile_seconds'] = round(time.perf_counter() - compile_started, 2)
                         if result['code'] != 0:
                             result['code'] = -1
                         emit('\nВремя сборки: %.2f с. Результат: %s.\n' %
                              (result['compile_seconds'], 'УСПЕШНО' if result['code'] == 0 else 'ОШИБКА'))
                         if result['code'] == 0:
+                            export_started = time.perf_counter()
                             try:
                                 export_dir, export_files = publish_payload(artifacts, app_root, project,
                                     result['fqbn'], stamp, result['compile_seconds'])
@@ -536,6 +817,7 @@ class BuildService:
                                 emit('Файл *.merged.bin является полным образом, а не OTA-приложением.\n')
                             result['export_dir'] = export_dir
                             result['export_files'] = export_files
+                            result['stage_seconds']['export'] = round(time.perf_counter() - export_started, 3)
                             if kind == 'uf2':
                                 uf2_files = [path for path in export_files if Path(path).suffix.casefold() == '.uf2']
                                 if len(uf2_files) != 1:
@@ -558,10 +840,16 @@ class BuildService:
             else:
                 result['code'] = -1
                 result['failure_reason'] = redact_upload_text(str(exc), target)
+                if result['compiler_errors']:
+                    result['failure_reason'] = _compiler_failure_note(result['compiler_errors'], result['failure_reason'])
             self.events.put(('cancellable', False))
             self.events.put(('stage', 'Отмена…' if cancelled else 'Завершение…'))
         finally:
+            if activity_entered:
+                activity_lock.__exit__(None, None, None)
             result["seconds"] = round(time.perf_counter() - started, 2)
+            if result['code'] == 0:
+                result.pop('failed_stage', None)
             elapsed = result["seconds"]
             duration = "%02d:%05.2f" % (int(elapsed // 60), elapsed % 60)
             timing = ('Время сборки и приёма OTA-образа' if result.get('upload_outcome') == 'staged'
