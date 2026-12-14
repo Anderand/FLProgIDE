@@ -49,6 +49,7 @@ from port_service import UploadPortLock
 from project_archive import (ArchiveCancelled, create_project_archive, destination_signature,
                              project_archive_entries, project_archive_snapshot,
                              project_file_snapshot, project_zip_snapshot)
+from window_layout import validate_window_layout
 try:
     from cache_maintenance import inspect_cache, clear_cache, prune_cache
 except ImportError:
@@ -143,6 +144,15 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         if self.language not in supported_locales():
             self.language = 'ru'
         self.config_data['language'] = self.language
+        self._window_layout_saved = self.config_data.get('window_layout')
+        self._window_layout_has_saved = isinstance(self._window_layout_saved, dict)
+        self._window_layout_restore_job = None
+        self._window_layout_apply_job = None
+        self._window_layout_save_job = None
+        self._window_layout_ready = False
+        self._window_layout_restore_done = False
+        self._window_layout_destroyed = False
+        self._window_layout_apply_attempts = 0
         install_tk_translation(self.language)
         self.app_title = APP_TITLE
         default_config = self.config_path.resolve() == Path(CONFIG).resolve()
@@ -178,7 +188,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self._cache_prune_job = self.after(1200, self._start_cache_prune)
         self.configure_styles()
         self.make_ui()
+        self._bind_window_layout_events()
         self.bind_shortcuts()
+        self._window_layout_restore_job = self.after_idle(self._restore_window_layout)
         self.protocol("WM_DELETE_WINDOW", self.close_app)
         self._window_group = None
         if os.name == 'nt':
@@ -217,6 +229,159 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         except OSError as exc:
             self.append_output("Не удалось сохранить настройки: %s\n" % exc, "error")
             return False
+
+    def _bind_window_layout_events(self):
+        self.bind('<Configure>', self._window_layout_configured, add='+')
+        self.bind('<Map>', self._window_layout_mapped, add='+')
+        self.bind('<Destroy>', self._window_layout_destroyed_event, add='+')
+        self.outer.bind('<Configure>', self._window_layout_configured, add='+')
+        self.workarea.bind('<Configure>', self._window_layout_configured, add='+')
+        for pane in (self.outer, self.workarea):
+            pane.bind('<ButtonRelease-1>', self._window_layout_sash_released, add='+')
+
+    def _restore_window_layout(self):
+        self._window_layout_restore_job = None
+        if self._window_layout_destroyed or not self.winfo_exists():
+            return
+        self.update_idletasks()
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        saved = self._window_layout_saved if self._window_layout_has_saved else {
+            'window_width': min(1460, screen_width - 80),
+            'window_height': min(940, screen_height - 100),
+            'sidebar_width': 210, 'output_height': 250,
+            'sidebar_visible': True, 'output_visible': True,
+        }
+        layout = validate_window_layout(saved, screen_width, screen_height)
+        width = layout.get('window_width', min(1460, screen_width - 80))
+        height = layout.get('window_height', min(940, screen_height - 100))
+        width = max(1050, int(width))
+        height = max(680, int(height))
+        self.geometry('%dx%d+35+35' % (width, height))
+        self.sidebar_width = int(layout.get('sidebar_width', 210))
+        self.output_height = int(layout.get('output_height', 250))
+        sidebar_visible = layout.get('sidebar_visible', True)
+        if not sidebar_visible and str(self.sidebar_widget) in tuple(map(str, self.outer.panes())):
+            self.outer.forget(self.sidebar_widget)
+        if not layout.get('output_visible', True) and str(self.output_area) in tuple(map(str, self.workarea.panes())):
+            self.workarea.forget(self.output_area)
+        self._window_layout_restore_done = True
+        if self.winfo_ismapped():
+            self._schedule_window_layout_sash_apply()
+
+    def _window_layout_mapped(self, event=None):
+        if (event is not None and event.widget is self and self._window_layout_restore_done
+                and not self._window_layout_destroyed):
+            self._window_layout_apply_attempts = 0
+            self._schedule_window_layout_sash_apply()
+
+    def _window_layout_destroyed_event(self, event):
+        if event.widget is not self:
+            return
+        self._window_layout_destroyed = True
+        for name in ('_window_layout_restore_job', '_window_layout_apply_job', '_window_layout_save_job'):
+            job = getattr(self, name, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, name, None)
+
+    def _schedule_window_layout_sash_apply(self, delay=None):
+        if self._window_layout_destroyed or not self._window_layout_restore_done:
+            return
+        if self._window_layout_apply_job is not None:
+            try:
+                self.after_cancel(self._window_layout_apply_job)
+            except tk.TclError:
+                pass
+        if delay is None:
+            self._window_layout_apply_job = self.after_idle(self._apply_window_layout_sashes)
+        else:
+            self._window_layout_apply_job = self.after(delay, self._apply_window_layout_sashes)
+
+    def _apply_window_layout_sashes(self):
+        self._window_layout_apply_job = None
+        if self._window_layout_destroyed or not self.winfo_exists():
+            return
+        self.update_idletasks()
+        if not self.winfo_ismapped():
+            return
+        if self.outer.winfo_width() <= 1 or self.workarea.winfo_height() <= 1:
+            self._window_layout_apply_attempts += 1
+            if self._window_layout_apply_attempts < 4:
+                self._schedule_window_layout_sash_apply(100)
+            return
+        try:
+            panes = tuple(map(str, self.outer.panes()))
+            if str(self.sidebar_widget) in panes:
+                usable = max(170, self.outer.winfo_width() - 650 - int(self.outer.cget('sashwidth')))
+                self.outer.sash_place(0, min(max(170, self.sidebar_width), usable), 0)
+            panes = tuple(map(str, self.workarea.panes()))
+            if str(self.output_area) in panes:
+                usable = max(80, self.workarea.winfo_height() - 200 - int(self.workarea.cget('sashwidth')))
+                output_height = min(max(80, self.output_height), usable)
+                self.workarea.sash_place(0, 0, max(200, self.workarea.winfo_height() - output_height))
+            self.update_idletasks()
+            self._window_layout_ready = True
+            self._window_layout_apply_attempts = 0
+            self._schedule_window_layout_save()
+        except tk.TclError:
+            self._window_layout_apply_attempts += 1
+            if self._window_layout_apply_attempts < 4:
+                self._schedule_window_layout_sash_apply(100)
+
+    def _window_layout_configured(self, _event=None):
+        if self._window_layout_ready:
+            self._schedule_window_layout_save()
+
+    def _window_layout_sash_released(self, _event=None):
+        if self._window_layout_ready:
+            self._schedule_window_layout_save()
+
+    def _capture_window_layout(self):
+        if not self._window_layout_ready or not self.winfo_ismapped():
+            return None
+        self.update_idletasks()
+        if self.winfo_width() <= 1 or self.winfo_height() <= 1:
+            return None
+        sidebar_visible = str(self.sidebar_widget) in tuple(map(str, self.outer.panes()))
+        output_visible = str(self.output_area) in tuple(map(str, self.workarea.panes()))
+        if sidebar_visible:
+            try:
+                self.sidebar_width = max(170, self.sidebar_widget.winfo_width())
+            except tk.TclError:
+                pass
+        if output_visible:
+            try:
+                self.output_height = max(80, self.output_area.winfo_height())
+            except tk.TclError:
+                pass
+        return validate_window_layout({
+            'window_width': self.winfo_width(), 'window_height': self.winfo_height(),
+            'sidebar_width': getattr(self, 'sidebar_width', 210),
+            'output_height': getattr(self, 'output_height', 250),
+            'sidebar_visible': sidebar_visible, 'output_visible': output_visible,
+        }, self.winfo_screenwidth(), self.winfo_screenheight())
+
+    def _schedule_window_layout_save(self):
+        if self._window_layout_destroyed or not self._window_layout_ready:
+            return
+        if self._window_layout_save_job is not None:
+            try:
+                self.after_cancel(self._window_layout_save_job)
+            except tk.TclError:
+                pass
+        self._window_layout_save_job = self.after(700, self._save_window_layout)
+
+    def _save_window_layout(self):
+        self._window_layout_save_job = None
+        if self._window_layout_destroyed:
+            return
+        layout = self._capture_window_layout()
+        if layout is not None and layout != self.config_data.get('window_layout'):
+            self.config_data['window_layout'] = layout
+            self.persist()
 
     def _prune_cache_best_effort(self):
         if prune_cache is None:
@@ -326,7 +491,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.label(inner, "Ctrl+O  открыть    ·    Ctrl+S  сохранить    ·    F7  собрать", font=FONT_UI).pack(anchor="w", pady=12)
         output_area = tk.Frame(self.workarea, bg=BG)
         self.output_area = output_area
-        self.workarea.add(output_area, height=100, minsize=80, stretch="never")
+        self.workarea.add(output_area, height=250, minsize=80, stretch="never")
         build_header = tk.Frame(output_area, bg=PANEL, padx=8, pady=2)
         build_header.pack(fill="x")
         self.build_status = self.label(build_header, "●  Готов к сборке", font=FONT_STRONG)
@@ -2088,6 +2253,15 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             return
         if not self.confirm_documents():
             return
+        if self._window_layout_save_job is not None:
+            try:
+                self.after_cancel(self._window_layout_save_job)
+            except tk.TclError:
+                pass
+            self._window_layout_save_job = None
+        layout = self._capture_window_layout()
+        if layout is not None and layout != self.config_data.get('window_layout'):
+            self.config_data['window_layout'] = layout
         if not self.persist():
             return
         if self._window_group is not None:
