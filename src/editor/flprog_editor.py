@@ -321,7 +321,8 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             if str(self.output_area) in panes:
                 usable = max(80, self.workarea.winfo_height() - 200 - int(self.workarea.cget('sashwidth')))
                 output_height = min(max(80, self.output_height), usable)
-                self.workarea.sash_place(0, 0, max(200, self.workarea.winfo_height() - output_height))
+                sash_width = int(self.workarea.cget('sashwidth'))
+                self.workarea.sash_place(0, 0, max(200, self.workarea.winfo_height() - output_height - sash_width))
             self.update_idletasks()
             self._window_layout_ready = True
             self._window_layout_apply_attempts = 0
