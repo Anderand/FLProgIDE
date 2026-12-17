@@ -20,14 +20,15 @@ from build_service import BuildService, diagnostic
 from editor_widgets import ACCENT, BG, FG, MUTED, PANEL, CodeTab
 from editor_features import EditorFeatures
 from board_manager import HardwareFeatures
-from board_service import BoardService, split_fqbn, version_key
+from board_service import BoardService, CliError, split_fqbn, version_key
 from deployment import (portable_defaults, sketch_path, path_values, save_path_settings,
                         resolve_path, flprog_path_values, FLPROG_DIRECTORIES,
                         PATH_FIELDS,
                         app_data_root, integration_directory, user_settings_path,
                         load_user_settings)
 from flprog_transfer import (WorkspaceLease, acknowledge_transfer, cleanup_transfers, is_reparse,
-                            tree_fingerprint, validate_transfer, remove_received_source)
+                            tree_fingerprint, validate_transfer, remove_received_source,
+                            confirmation_key, confirmed_legacy_fqbn)
 from flprog_transfer import (validate_launch_request, LaunchRequestLock,
                             atomic_json_write)
 from rt_hw_formatter import format_rt_hw_board_headers, has_formatted_rt_hw_board_headers
@@ -56,7 +57,7 @@ except ImportError:
     inspect_cache = clear_cache = prune_cache = None
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_TITLE = 'FLProg IDE 0.18.3'
+APP_TITLE = 'FLProg IDE 0.18.5'
 WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
@@ -118,6 +119,13 @@ _project_archive_entries = project_archive_entries
 _project_file_snapshot = project_file_snapshot
 _project_archive_snapshot = project_archive_snapshot
 _project_zip_snapshot = project_zip_snapshot
+
+
+def acknowledged_board_fqbn(status, configured_fqbn, transfer):
+    """Only acknowledge a board when the transfer resolved it."""
+    if status != 'opened' or (transfer or {}).get('board_warning'):
+        return ''
+    return str(configured_fqbn or '')
 
 
 class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
@@ -698,6 +706,10 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 self.workspace_lease.close()
             self.workspace_lease = lease
         self.project, self.main_file = path.parent, primary
+        if switching:
+            self._unresolved_board_warning = None
+            self._pending_legacy_confirmation = None
+            self._legacy_defaults_warning = None
         try:
             self.project_display = project_display_name(self.work_root, self.project)
         except OSError as exc:
@@ -968,15 +980,127 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
 
     def schedule_auto(self):
         self.cancel_auto()
-        if self.config_data.get("auto_build") and self.project:
+        if self.config_data.get("auto_build") and self.project and not getattr(self, '_unresolved_board_warning', None):
             self.auto_job = self.after(1000, self.start_build)
 
-    def start_build(self, kind="build", upload=None, memory_policy=None, firmware_package=None):
+    def apply_board_profile(self, fqbn, name):
+        apply_profile = getattr(super(), 'apply_board_profile', None)
+        if not callable(apply_profile):
+            raise RuntimeError('Применение профиля платы недоступно.')
+        identity = self.__dict__.get('_pending_legacy_confirmation')
+        valid = None
+        if identity:
+            try:
+                source_base = split_fqbn(identity['source_fqbn'])[0]
+                selected_base = split_fqbn(fqbn)[0]
+            except (ValueError, KeyError):
+                source_base = selected_base = None
+            if source_base == selected_base:
+                try:
+                    service = BoardService(self.config_data['arduino_cli'], self.config_data['cli_config'], self.service.log_dir)
+                    valid = confirmed_legacy_fqbn(identity, {confirmation_key(identity): fqbn}, service)
+                except (OSError, ValueError, KeyError, CliError):
+                    valid = None
+                if not valid:
+                    self.set_status('Параметры платы не подтверждены. Проверьте установленное ядро в менеджере плат.')
+                    return False
+        result = apply_profile(fqbn, name)
+        if result is not False:
+            if identity and valid:
+                key = confirmation_key(identity)
+                if valid:
+                    approvals = self.config_data.setdefault('legacy_board_approvals', {})
+                    previous = approvals.get(key)
+                    approvals[key] = valid
+                    if self.persist() is False:
+                        if previous is None:
+                            approvals.pop(key, None)
+                        else:
+                            approvals[key] = previous
+                        return False
+            self._pending_legacy_confirmation = None
+            self._legacy_defaults_warning = None
+            self._unresolved_board_warning = None
+        return result
+
+    def warn_unmatched_board(self, warning):
+        self._unresolved_board_warning = str(warning)[:1000]
+        self.cancel_auto()
+        self.append_output('Плата Classic не определена: ' + self._unresolved_board_warning + '\n', 'error')
+        self.set_status('Выберите плату в менеджере плат перед сборкой.')
+        if messagebox.askyesno('Плата Classic', self._unresolved_board_warning +
+                '\n\nПлата не выбрана. Открыть менеджер плат?', parent=self):
+            self.boards_dialog()
+
+    def warn_board_defaults(self, warning):
+        identity = self.__dict__.get('_pending_legacy_confirmation') or {}
+        keys = ', '.join(identity.get('skipped_keys', []))
+        self._legacy_defaults_warning = ('Плата выбрана. Для устаревших параметров Classic '
+                                         'использованы значения установленного ядра' +
+                                         (': ' + keys if keys else '') + '.')
+        self.append_output('Предупреждение: ' + self._legacy_defaults_warning + '\n', 'muted')
+        self.set_status('Сборка доступна. Перед прошивкой примените параметры платы.')
+
+    def require_legacy_board_confirmation(self):
+        if not getattr(self, '_legacy_defaults_warning', None):
+            return True
+        if not messagebox.askyesno('Параметры платы',
+                self._legacy_defaults_warning + '\n\nИспользовать текущие параметры установленного ядра для прошивки?',
+                parent=self):
+            self.set_status('Прошивка отменена. Параметры платы не подтверждены.')
+            return False
+        fqbn = self.config_data['fqbn']
+        identity = getattr(self, '_pending_legacy_confirmation', None)
+        try:
+            service = BoardService(self.config_data['arduino_cli'], self.config_data['cli_config'], self.service.log_dir)
+            valid = identity and confirmed_legacy_fqbn(identity, {confirmation_key(identity): fqbn}, service)
+        except (OSError, ValueError, KeyError, CliError):
+            valid = None
+        if not valid:
+            self.set_status('Проверьте и примените параметры платы в менеджере плат.')
+            self.boards_dialog()
+            return False
+        name = self.board_labels.get(split_fqbn(fqbn)[0]) or self.board_name()
+        applied = self.apply_board_profile(fqbn, name) is not False
+        approved = self.config_data.get('legacy_board_approvals', {}).get(confirmation_key(identity)) == fqbn
+        if not applied or not approved:
+            self._pending_legacy_confirmation = identity
+            self._legacy_defaults_warning = self._legacy_defaults_warning or 'Параметры платы не подтверждены.'
+            self.set_status('Не удалось сохранить подтверждение параметров платы.')
+            return False
+        return True
+
+    def operation_busy(self):
         if self.busy or self.service.running:
             self.set_status('Дождитесь завершения текущей операции; повторный запуск не поставлен в очередь')
+            return True
+        return False
+
+    def start_upload(self, firmware_package=None, auto_discover=True):
+        if self.operation_busy():
+            return
+        if self.require_legacy_board_confirmation():
+            return super().start_upload(firmware_package=firmware_package, auto_discover=auto_discover)
+
+    def start_ota_upload(self, firmware_package=None):
+        if self.operation_busy():
+            return
+        if self.require_legacy_board_confirmation():
+            return super().start_ota_upload(firmware_package=firmware_package)
+
+    def start_build(self, kind="build", upload=None, memory_policy=None, firmware_package=None):
+        if getattr(self, '_unresolved_board_warning', None):
+            self.set_status('Выберите плату в менеджере плат перед сборкой.')
+            return
+        if self.operation_busy():
             return
         if firmware_package and kind != 'upload':
             self.set_status('Готовый пакет можно использовать только в явно выбранной операции прошивки')
+            return
+        if kind == 'uf2' and split_fqbn(self.config_data['fqbn'])[0].split(':')[1] != 'rp2040':
+            messagebox.showerror('Загрузка UF2', 'Режим UF2 доступен только для семейства RP2040.', parent=self)
+            return
+        if kind in ('upload', 'uf2') and not self.require_legacy_board_confirmation():
             return
         if kind == 'export':
             if self.busy or self.service.running:
@@ -986,9 +1110,6 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             # An accepted explicit export supersedes a queued background build.
             self.pending_action, self.pending_save = None, False
         elif kind == 'uf2':
-            if split_fqbn(self.config_data['fqbn'])[0].split(':')[1] != 'rp2040':
-                messagebox.showerror('Загрузка UF2', 'Режим UF2 доступен только для семейства RP2040.', parent=self)
-                return
             self.pending_action, self.pending_save = None, False
             self.cancel_auto()
         else:
@@ -1056,6 +1177,8 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.append_output("[%s] %s · %s\n" % (time.strftime("%H:%M:%S"), action, operation_name), "accent")
         jobs = self.config_data["jobs"] or translate_text("авто", self.language)
         self.append_output("Плата: %s  |  Потоки: %s\n" % (self.config_data["fqbn"], jobs), "muted")
+        if getattr(self, '_legacy_defaults_warning', None):
+            self.append_output('Предупреждение: ' + self._legacy_defaults_warning + '\n', 'muted')
         if kind == "warmup":
             self.append_output("Собираем текущий проект, чтобы подготовить кэш ядра и подключённых библиотек.\n", "muted")
         if kind == 'upload':
@@ -1689,6 +1812,17 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 if self.busy and hasattr(self, 'cancel_btn'):
                     self.cancel_btn.configure(state='normal' if payload else 'disabled')
                     self.update_menu_states()
+            elif event == 'webui_confirm':
+                flush_output()
+                try:
+                    payload['approved'] = messagebox.askyesno(
+                        'Запись WebUI LittleFS',
+                        'Вместе с программой будет записан раздел LittleFS '
+                        '(0x%X, %d байт). Все существующие файлы в этом разделе будут заменены.\n\n'
+                        'Продолжить прошивку?' % (payload['offset'], payload['size']),
+                        parent=self, default='no', icon='warning')
+                finally:
+                    payload['ready'].set()
             elif event == "done":
                 flush_output()
                 self.finish_build(payload)
@@ -2366,7 +2500,7 @@ if __name__ == "__main__":
             'request_id': args.launch_request_id,
             'status': result_status,
             'project': str(args.project.resolve()),
-            'fqbn': str(studio.config_data.get('fqbn', '') or '') if result_status == 'opened' else '',
+            'fqbn': acknowledged_board_fqbn(result_status, studio.config_data.get('fqbn'), transfer),
         }
         if result_status == 'error':
             result_payload['error'] = 'Редактор не смог открыть выбранный проект или применить профиль.'
@@ -2404,6 +2538,21 @@ if __name__ == "__main__":
         except (OSError, TimeoutError, ValueError) as exc:
             opened = False
             studio.set_status('Не удалось подтвердить открытие проекта: ' + str(exc))
-    if opened and args.compile:
+    board_warning = transfer.get('board_warning') if opened and transfer else None
+    defaults_warning = transfer.get('board_defaults_warning') if opened and transfer else None
+    if board_warning:
+        studio._unresolved_board_warning = str(board_warning)[:1000]
+        studio.after(350, lambda: studio.warn_unmatched_board(board_warning))
+    elif defaults_warning:
+        studio._pending_legacy_confirmation = (transfer.get('compilation') or {}).get('legacy_confirmation')
+        studio._legacy_defaults_warning = str(defaults_warning)[:1000]
+        def show_defaults_warning():
+            if not getattr(studio, '_legacy_defaults_warning', None):
+                return
+            studio.warn_board_defaults(defaults_warning)
+            if args.compile:
+                studio.start_build()
+        studio.after(350, show_defaults_warning)
+    elif opened and args.compile:
         studio.after(350, studio.start_build)
     studio.mainloop()

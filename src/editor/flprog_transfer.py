@@ -11,7 +11,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from board_service import make_fqbn, option_defaults, validate_options
+from board_service import make_fqbn, option_defaults, split_fqbn, validate_options
 
 
 RECEIPT = '.flp2-received.json'
@@ -101,16 +101,23 @@ class LaunchRequestLock:
             self.stream = None
 
 
-def preferences_file(folder, fallback=None):
-    for name in ('preferences.txt', 'preferenses.txt'):
-        path = Path(folder) / name
-        if path.is_file():
-            return path
-    if fallback is not None and Path(fallback).resolve() != Path(folder).resolve():
+def optional_preferences_file(folder, fallback=None):
+    for directory in (folder, fallback):
+        if directory is None:
+            continue
         for name in ('preferences.txt', 'preferenses.txt'):
-            path = Path(fallback) / name
+            path = Path(directory) / name
+            if os.path.lexists(str(path)) and has_reparse_ancestor(path):
+                raise ValueError('Файл настроек не должен быть ссылкой: ' + str(path))
             if path.is_file():
                 return path
+    return None
+
+
+def preferences_file(folder, fallback=None):
+    path = optional_preferences_file(folder, fallback)
+    if path is not None:
+        return path
     raise ValueError('Не найден preferences.txt (или preferenses.txt) рядом со скетчем или в папке интеграции FLProg IDE.')
 
 
@@ -140,15 +147,57 @@ def compilation_profile(path, board_service):
     details = board_service.details(base)
     options = option_defaults(details)
     prefix = parts[2] + '_'
+    mismatched = sorted(key[7:] for key, value in preferences.items()
+                        if key.startswith('custom_') and not value.startswith(prefix))
+    if mismatched:
+        raise ValueError('Пакет платы не поддерживает сохранённые параметры: ' + ', '.join(mismatched))
     selected = {key[7:]: value[len(prefix):] for key, value in preferences.items()
                 if key.startswith('custom_') and value.startswith(prefix)}
+    supported = {item['option'] for item in details.get('config_options', [])}
+    skipped = sorted(key for key, value in selected.items() if key not in supported and value == 'default')
+    for key in skipped:
+        del selected[key]
     validate_options(details, selected)
     options.update(selected)
     warnings = preferences.get('compiler.warning_level', 'default')
     if warnings not in ('none', 'default', 'more', 'all'):
         raise ValueError('Неизвестный compiler.warning_level: ' + warnings)
-    return {'fqbn': make_fqbn(base, options), 'board_name': details['name'],
-            'warnings': warnings, 'verbose': preferences.get('build.verbose', 'false').lower() == 'true'}
+    profile = {'fqbn': make_fqbn(base, options), 'board_name': details['name'],
+               'warnings': warnings, 'verbose': preferences.get('build.verbose', 'false').lower() == 'true'}
+    if skipped:
+        profile['legacy_confirmation'] = {'source_fqbn': make_fqbn(base, {key[7:]: value[len(prefix):]
+            for key, value in preferences.items() if key.startswith('custom_')}),
+            'core_version': details.get('version', ''), 'skipped_keys': skipped}
+        profile['board_defaults_warning'] = ('Пакет не поддерживает параметры Classic: ' + ', '.join(skipped) +
+            '. Используются значения по умолчанию пакета. Проверьте и примените параметры платы перед сборкой.')
+    return profile
+
+
+def confirmation_key(identity):
+    return json.dumps(identity, sort_keys=True, separators=(',', ':'))
+
+
+def confirmed_legacy_fqbn(identity, approvals, service):
+    """Return a still-valid approval for precisely this source and installed core."""
+    if not identity or not identity.get('core_version'):
+        return None
+    fqbn = approvals.get(confirmation_key(identity))
+    if not isinstance(fqbn, str):
+        return None
+    try:
+        source_base, _ = split_fqbn(identity['source_fqbn'])
+        base, options = split_fqbn(fqbn)
+        if base != source_base:
+            return None
+        details = service.details(fqbn)
+        if details.get('version') != identity['core_version']:
+            return None
+        validate_options(details, options)
+        if set(options) != set(option_defaults(details)):
+            return None
+        return fqbn
+    except (ValueError, KeyError):
+        return None
 
 
 def is_reparse(path):
@@ -225,7 +274,6 @@ def menu_input(argument, incoming, preferences_fallback=None):
             raise ValueError('Папка передачи не должна быть ссылкой: ' + str(folder))
         if folder.is_dir():
             tree_fingerprint(folder)
-        preferences_file(folder, preferences_fallback)
         return supplied
     candidates = []
     for folder in incoming.glob('prj_*'):
@@ -233,13 +281,12 @@ def menu_input(argument, incoming, preferences_fallback=None):
             continue
         sketch = folder / (folder.name + '.ino')
         if sketch.is_file():
-            try:
-                preferences_file(folder, preferences_fallback)
-            except ValueError:
-                continue
+            if has_reparse_ancestor(sketch):
+                raise ValueError('Ссылки в папке передачи не поддерживаются: ' + str(sketch))
+            tree_fingerprint(folder)
             candidates.append(sketch)
     if not candidates:
-        raise ValueError('Нет новой папки prj_N со скетчем и preferences.txt в ' + str(incoming))
+        raise ValueError('Нет новой папки prj_N со скетчем в ' + str(incoming))
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.parent.stat().st_ctime_ns))
 
 

@@ -73,8 +73,10 @@ def version_key(version):
 
 
 class BoardService:
-    def __init__(self, cli, config, log_dir):
+    def __init__(self, cli, config, log_dir, classic_root=None, classic_mappings=None):
         self.cli, self.config, self.log_dir = Path(cli), Path(config), Path(log_dir)
+        self.classic_root = classic_root
+        self.classic_mappings = classic_mappings if classic_mappings is not None else {}
         package_root = Path(__file__).resolve().parents[2]
         try:
             self.log_dir.resolve().relative_to(package_root)
@@ -292,7 +294,32 @@ class BoardService:
 
     def catalog(self):
         # No package indexes, library discovery or compiler initialization here.
-        return {'boards': self.boards(), 'config': self.configuration()}
+        config = self.configuration()
+        return self._with_classic({'boards': self.boards(config), 'config': config}, refresh=True)
+
+    def _with_classic(self, data, refresh):
+        if not self.classic_root:
+            return data
+        from classic_boards import classic_mapping_key, load_classic_catalog
+        rows, message = load_classic_catalog(
+            self.classic_root, self.config.parent.parent / 'cache/classic-catalog', allow_refresh=refresh)
+        installed = {board['fqbn'] for board in data['boards']}
+        profiles = []
+        for row in rows:
+            parts = [row[key] for key in ('package', 'platform', 'board')]
+            target = ':'.join(parts) if all(parts) else ''
+            # Arduino identifiers are case-sensitive, including on Windows.
+            fqbn = target if target in installed else ''
+            mapping_key = classic_mapping_key(self.classic_root, row['id'], row['name'])
+            mapped = self.classic_mappings.get(mapping_key)
+            manual_mapping = not fqbn and isinstance(mapped, str) and bool(mapped)
+            if manual_mapping and mapped in installed:
+                fqbn = mapped
+            profiles.append(dict(row, fqbn=fqbn, target=target, mapping_key=mapping_key,
+                                 manual_mapping=manual_mapping))
+        data.update(classic_profiles=sorted(profiles, key=lambda p: (p['name'].casefold(), p['id'])),
+                    classic_message=message)
+        return data
 
     def local_catalog(self, packages_dir=None, sketchbook_dir=None):
         """Read installed board metadata without CLI or package-index reads."""
@@ -319,9 +346,9 @@ class BoardService:
             release = {'name': platform['name'], 'version': version, 'boards': []}
             packages.append({'id': key, 'maintainer': key.split(':', 1)[0],
                 'installed_version': version, 'releases': {version: release}, 'latest_version': version})
-        return {'boards': self._boards_from_platforms(installed),
+        return self._with_classic({'boards': self._boards_from_platforms(installed),
                 'platforms': sorted(packages, key=lambda p: p['id'].casefold()),
-                'platforms_complete': False, 'config': config}
+                'platforms_complete': False, 'config': config}, refresh=False)
 
     def run(self, args, emit):
         self.log_dir.mkdir(parents=True, exist_ok=True)

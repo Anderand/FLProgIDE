@@ -1,6 +1,6 @@
 {
   "name": "FLProg IDE",
-  "version": "0.18.3",
+  "version": "0.18.5",
   "cache_maintenance": {
     "automatic": "Prune build/shared-inputs profiles older than 30 days or above the configured limit. Keep at least the newest 3 and skip locked profiles. Remove abandoned upload/export staging folders after 7 days.",
     "profile_cache_limit_mib": {"default": 1024, "min": 64, "max": 65536},
@@ -34,6 +34,10 @@
     {
       "name": "ctags",
       "version": "5.8-arduino11"
+    },
+    {
+      "name": "ctags",
+      "version": "5.8-arduino12"
     },
     {
       "name": "dfu-discovery",

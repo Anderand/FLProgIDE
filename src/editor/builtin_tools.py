@@ -6,6 +6,7 @@ from pathlib import Path
 
 BUNDLED_TOOLS = (
     ('ctags', '5.8-arduino11'),
+    ('ctags', '5.8-arduino12'),
     ('dfu-discovery', '0.1.2'),
     ('mdns-discovery', '1.0.12'),
     ('mdns-discovery', '1.1.0'),

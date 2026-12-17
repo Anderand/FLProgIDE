@@ -108,7 +108,7 @@ class BoardSamIdeTests(unittest.TestCase):
                         dialog = flprog_editor.Studio.show_board_info(harness)
                         _pump(harness, lambda: len(dialog.device_labels) == 2 and
                               'Arduino Due' in dialog.profile_text.get('1.0', 'end'))
-                        self.assertEqual(flprog_editor.APP_TITLE, 'FLProg IDE 0.18.3')
+                        self.assertEqual(flprog_editor.APP_TITLE, 'FLProg IDE 0.18.5')
                         self.assertEqual(dialog._mode_code(), 'SAM')
                         self.assertEqual(seen, [])
                         self.assertIn('disabled', dialog.read_button.state())

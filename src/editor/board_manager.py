@@ -3,10 +3,12 @@ import queue
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from board_service import BoardService, is_flprog_board, make_fqbn, option_defaults, parse_urls, split_fqbn, validate_options, version_key
+from classic_boards import classic_options, resolve_classic_root
 from editor_widgets import ACCENT, BG, FG, MUTED, PANEL
 from editor_theme import (BORDER, SURFACE, ERROR, FONT_UI, FONT_SMALL, FONT_HEADING, FONT_LOG,
                           DIALOG_PAD, SECTION_PAD, dialog_header, dialog_footer)
@@ -54,13 +56,26 @@ def grouped_board_rows(boards, flprog_only=True, query=''):
                 key=lambda item: (item[0][0].casefold(), item[0][1].casefold()))]
 
 
+def matching_installed_boards(boards, query):
+    query = query.strip().casefold()
+    return sorted((board for board in boards if query in (board['name'] + ' ' + board['fqbn']).casefold()),
+                  key=lambda board: (board['name'].casefold(), board['fqbn']))
+
+
+def classic_profile_options(profile, details):
+    return ({}, []) if profile.get('manual_mapping') else classic_options(profile, details)
+
+
 class BoardManager(tk.Toplevel):
     def __init__(self, app, page=0):
         super().__init__(app)
         self.app = app
-        service_key = (app.config_data['arduino_cli'], app.config_data['cli_config'], str(app.service.log_dir))
+        classic_root = resolve_classic_root(Path(__file__).resolve().parents[2], app.config_data.get('flprog_root'))
+        service_key = (app.config_data['arduino_cli'], app.config_data['cli_config'], str(app.service.log_dir),
+                       classic_root)
+        mappings = app.config_data.setdefault('classic_board_mappings', {})
         if getattr(app, '_board_service_key', None) != service_key:
-            app._board_service = BoardService(*service_key)
+            app._board_service = BoardService(*service_key, classic_mappings=mappings)
             app._board_service_key = service_key
             app._board_metadata_lock = threading.Lock()
             app._board_catalog_cache = None
@@ -95,6 +110,8 @@ class BoardManager(tk.Toplevel):
         self.pending_board = None
         self.catalog_data = None
         self.boards = []
+        self.classic_profiles = {}
+        self._classic_selection = None
         self.platforms = {}
         self.packages_requested = False
         self.cache_loading = False
@@ -120,11 +137,14 @@ class BoardManager(tk.Toplevel):
         self.book = ttk.Notebook(self)
         self.book.pack(fill='both', expand=True, padx=DIALOG_PAD, pady=(0, SECTION_PAD))
         self.board_page, self.package_page, self.sources_page = [tk.Frame(self.book, bg=PANEL, padx=SECTION_PAD, pady=SECTION_PAD) for _ in range(3)]
-        for frame, name in ((self.board_page, 'Плата и параметры'), (self.package_page, 'Менеджер плат'), (self.sources_page, 'Источники пакетов')):
+        self.classic_page = tk.Frame(self.book, bg=PANEL, padx=SECTION_PAD, pady=SECTION_PAD)
+        for frame, name in ((self.board_page, 'Плата и параметры'), (self.package_page, 'Менеджер плат'),
+                            (self.sources_page, 'Источники пакетов'), (self.classic_page, 'Платы Classic')):
             self.book.add(frame, text=name)
         self.make_board_page()
         self.make_package_page()
         self.make_sources_page()
+        self.make_classic_page()
         self.book.select(page)
         self.book.bind('<<NotebookTabChanged>>', self.load_visible_page)
         app.install_shortcuts(self)
@@ -250,6 +270,174 @@ class BoardManager(tk.Toplevel):
         self.label(self.sources_page, 'После обновления каталога пакет появится во вкладке «Менеджер плат».', fg=MUTED).pack(anchor='w', pady=12)
         self.save_urls_button = self.button(self.sources_page, 'Сохранить адреса и обновить каталог', self.save_sources, style='Accent.TButton')
         self.save_urls_button.pack(anchor='e')
+
+    def make_classic_page(self):
+        self.label(self.classic_page, 'Описания плат из установленного FLProg Classic',
+                   font=FONT_HEADING).pack(anchor='w')
+        self.classic_filter = tk.StringVar()
+        ttk.Entry(self.classic_page, textvariable=self.classic_filter).pack(fill='x', pady=(10, 8))
+        self.classic_tree = self.tree(self.classic_page, [('name', 'Плата Classic'),
+            ('target', 'Плата Arduino'), ('status', 'Состояние')], [340, 270, 200])
+        self.classic_tree.bind('<<TreeviewSelect>>', self.classic_selection_changed)
+        self.classic_tree.bind('<Double-1>', lambda _event: self.configure_classic_board())
+        self.classic_filter.trace_add('write', lambda *_: self.fill_classic_tree())
+        self.classic_notice = self.label(self.classic_page, '', fg=MUTED, justify='left', wraplength=850)
+        self.classic_notice.pack(fill='x', pady=10)
+        buttons = tk.Frame(self.classic_page, bg=PANEL)
+        buttons.pack(fill='x')
+        self.classic_refresh = self.button(buttons, 'Обновить из Classic', self.refresh_classic_boards)
+        self.classic_refresh.pack(side='left')
+        self.classic_unlink = self.button(buttons, 'Снять привязку', self.unlink_classic_board)
+        self.classic_unlink.pack(side='left', padx=6)
+        self.classic_link = self.button(buttons, 'Связать с платой Arduino…', self.link_classic_board)
+        self.classic_link.pack(side='left')
+        self.classic_configure = self.button(buttons, 'Настроить выбранную плату', self.configure_classic_board,
+                                             style='Accent.TButton')
+        self.classic_configure.pack(side='right')
+
+    def fill_classic_tree(self):
+        selected = self.classic_tree.selection()
+        self.classic_tree.delete(*self.classic_tree.get_children())
+        query = self.classic_filter.get().strip().casefold()
+        for ident, profile in self.classic_profiles.items():
+            if query and query not in (profile['name'] + ' ' + profile['target']).casefold():
+                continue
+            status = ('Связана вручную' if profile.get('manual_mapping') and profile['fqbn'] else
+                      'Доступна' if profile['fqbn'] else
+                      'Пакет или плата не установлены' if profile['target'] else 'Не задана плата Arduino')
+            self.classic_tree.insert('', 'end', iid=ident, values=(profile['name'], profile['fqbn'] or profile['target'] or '—', status))
+        if selected and self.classic_tree.exists(selected[0]):
+            self.classic_tree.selection_set(selected[0])
+        self.classic_selection_changed()
+
+    def classic_selection_changed(self, _event=None):
+        selected = self.classic_tree.selection()
+        profile = self.classic_profiles.get(selected[0]) if selected else None
+        has_mapping = bool(profile and profile.get('mapping_key') in self.app.config_data.get('classic_board_mappings', {}))
+        message = (self.catalog_data or {}).get('classic_message', '')
+        if profile:
+            message = ('Выберите «Настроить выбранную плату» и проверьте параметры перед применением.'
+                       if profile['fqbn'] else
+                       'В Classic не задана плата Arduino. Добавьте привязку в описании платы Classic.'
+                       if not profile['target'] else 'Установите пакет, содержащий указанную плату Arduino.')
+            if profile.get('manual_mapping') and profile['fqbn']:
+                message = 'Плата связана вручную. Параметры Classic не переносятся. Проверьте параметры Arduino.'
+            elif profile.get('manual_mapping'):
+                message = 'Плата из ручной привязки больше не установлена. Выберите другую или снимите привязку.'
+            elif not profile['fqbn']:
+                message += ' Можно вручную связать плату с установленным профилем Arduino.'
+            if has_mapping and not profile.get('manual_mapping'):
+                message += ' Сохранённая ручная привязка сейчас не используется.'
+        self.classic_notice.configure(text=message or 'Список обновляется при изменении образа FLProg Classic.')
+        if hasattr(self, 'classic_configure'):
+            enabled = bool(profile and profile['fqbn'] and not (self.working or self.compile_busy or
+                            self.app.busy or self.metadata_working))
+            self.classic_configure.configure(state='normal' if enabled else 'disabled')
+            locked = self.working or self.compile_busy or self.app.busy or self.metadata_working
+            self.classic_link.configure(state='normal' if profile and profile.get('mapping_key') and
+                (not profile['fqbn'] or profile.get('manual_mapping')) and not locked else 'disabled')
+            self.classic_unlink.configure(state='normal' if has_mapping and not locked else 'disabled')
+
+    def refresh_classic_boards(self):
+        if self.working or self.compile_busy or self.app.busy:
+            return
+        self.request_metadata('Читаю платы Classic', self.service.catalog, self.loaded_catalog, kind='catalog_refresh')
+
+    def save_classic_mapping(self, key, fqbn):
+        if self.mutations_blocked() or self.metadata_working or not key:
+            return False
+        if fqbn is not None and fqbn not in {board['fqbn'] for board in self.boards}:
+            return False
+        mappings = self.app.config_data.setdefault('classic_board_mappings', {})
+        previous = mappings.copy()
+        if fqbn is None:
+            mappings.pop(key, None)
+        else:
+            mappings[key] = fqbn
+        if self.app.persist() is False:
+            mappings.clear()
+            mappings.update(previous)
+            self.status.configure(text='Не удалось сохранить привязку Classic.', fg=ERROR)
+            return False
+        self.refresh_classic_boards()
+        return True
+
+    def unlink_classic_board(self):
+        selected = self.classic_tree.selection()
+        profile = self.classic_profiles.get(selected[0]) if selected else None
+        if profile and profile.get('mapping_key') in self.app.config_data.get('classic_board_mappings', {}) and messagebox.askyesno('Привязка Classic',
+                'Снять ручную привязку для «%s»?' % profile['name'], parent=self):
+            self.save_classic_mapping(profile.get('mapping_key'), None)
+
+    def link_classic_board(self):
+        selected = self.classic_tree.selection()
+        profile = self.classic_profiles.get(selected[0]) if selected else None
+        if not profile or not profile.get('mapping_key') or self.mutations_blocked() or self.metadata_working:
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title('Привязка платы Classic')
+        dialog.configure(bg=PANEL)
+        dialog.transient(self)
+        dialog.geometry('680x480')
+        self.label(dialog, 'Выберите установленную плату для «%s»' % profile['name'],
+                   font=FONT_HEADING).pack(anchor='w', padx=16, pady=12)
+        query = tk.StringVar(dialog)
+        ttk.Entry(dialog, textvariable=query).pack(fill='x', padx=16, pady=(0, 8))
+        table = tk.Frame(dialog, bg=PANEL)
+        table.pack(fill='both', expand=True, padx=16)
+        tree = ttk.Treeview(table, columns=('name', 'fqbn'), show='headings', selectmode='browse')
+        tree.heading('name', text='Плата Arduino')
+        tree.heading('fqbn', text='FQBN')
+        scrollbar = ttk.Scrollbar(table, command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
+        tree.pack(fill='both', expand=True)
+        def populate(*_args):
+            tree.delete(*tree.get_children())
+            for board in matching_installed_boards(self.boards, query.get()):
+                tree.insert('', 'end', iid=board['fqbn'], values=(board['name'], board['fqbn']))
+            confirm.configure(state='disabled')
+        def selected_board(_event=None):
+            confirm.configure(state='normal' if tree.selection() else 'disabled')
+        def close():
+            dialog.destroy()
+            self.grab_set()
+        def save():
+            selection = tree.selection()
+            if not selection:
+                return
+            fqbn = selection[0]
+            if messagebox.askyesno('Подтверждение привязки', 'Связать «%s» с %s?\nПараметры Classic переноситься не будут.' %
+                                   (profile['name'], fqbn), parent=dialog):
+                if self.save_classic_mapping(profile['mapping_key'], fqbn):
+                    close()
+        row = tk.Frame(dialog, bg=PANEL)
+        row.pack(fill='x', padx=16, pady=12)
+        ttk.Button(row, text='Отмена', command=close).pack(side='left')
+        confirm = ttk.Button(row, text='Связать', command=save, state='disabled')
+        confirm.pack(side='right')
+        query.trace_add('write', populate)
+        tree.bind('<<TreeviewSelect>>', selected_board)
+        dialog.protocol('WM_DELETE_WINDOW', close)
+        populate()
+        dialog.grab_set()
+
+    def configure_classic_board(self):
+        selected = self.classic_tree.selection()
+        profile = self.classic_profiles.get(selected[0]) if selected else None
+        if not profile or not profile['fqbn'] or self.working or self.compile_busy or self.app.busy:
+            return
+        self._classic_selection = profile
+        self.selected_board = profile['fqbn']
+        self.details_generation += 1
+        self.pending_board = self.selected_board
+        if self.board_tree.exists(self.selected_board):
+            self.board_tree.selection_set(self.selected_board)
+            self.board_tree.see(self.selected_board)
+        else:
+            self.board_tree.selection_remove(*self.board_tree.selection())
+        self.book.select(self.board_page)
+        self.load_pending_board()
 
     def run_task(self, title, operation, success):
         if self.metadata_working:
@@ -380,11 +568,11 @@ class BoardManager(tk.Toplevel):
                         if key is not None:
                             self.board_metadata.configure(text='Параметры недоступны: ' + error[:300])
                 elif is_current:
+                    if self.metadata_pending is None:
+                        self.status.configure(text='Готово', fg=ACCENT)
                     callback(result)
                 elif kind == 'packages':
                     self.packages_requested = False
-                if self.metadata_pending is None and not error:
-                    self.status.configure(text='Готово', fg=ACCENT)
                 self.update_controls()
                 self._start_pending_metadata()
                 if not self.metadata_working and self.catalog_refresh_pending:
@@ -434,6 +622,7 @@ class BoardManager(tk.Toplevel):
         self.flprog_checkbox.configure(state='disabled' if self.working else 'normal')
         for widget in self.option_widgets:
             widget.configure(state='disabled' if metadata_locked else 'readonly')
+        self.classic_selection_changed()
         if locked:
             self.urls.configure(state='disabled')
         else:
@@ -451,11 +640,18 @@ class BoardManager(tk.Toplevel):
                 self.load_visible_page()
 
     def loaded_catalog(self, data):
+        if self._classic_selection:
+            self._classic_selection = None
+            self.current_base = None
+            self.details_data = None
+            self.details_generation += 1
         self.catalog_data = data
         self.app._board_catalog_cache = data
         self.app._board_catalog_key = self.service_key
         boards_changed = data['boards'] != self.boards
         self.boards = data['boards']
+        self.classic_profiles = {str(p['id']): p for p in data.get('classic_profiles', [])}
+        self.fill_classic_tree()
         self._board_filter_cache.clear()
         self._board_filter_key = None
         if boards_changed:
@@ -464,6 +660,9 @@ class BoardManager(tk.Toplevel):
         self.packages_requested = bool(data.get('platforms_complete', 'platforms' in data))
         if not self.app.busy:
             self.app.board_labels = {b['fqbn']: b['name'] for b in self.boards}
+            classic_name = self.app.config_data.get('classic_board_labels', {}).get(self.app.config_data['fqbn'])
+            if classic_name:
+                self.app.board_labels[split_fqbn(self.app.config_data['fqbn'])[0]] = classic_name
             self.app.config_data['board_labels'] = self.app.board_labels
             self.app.board_var.set(self.app.board_name())
         self.urls.configure(state='normal')
@@ -597,6 +796,12 @@ class BoardManager(tk.Toplevel):
             return
         if base not in {board['fqbn'] for board in self.boards}:
             return
+        # TreeviewSelect is also generated by configure_classic_board.
+        if base == self.selected_board and (self.metadata_working or self.details_data):
+            return
+        if self._classic_selection:
+            self._classic_selection = None
+            self.details_data = None
         if base == self.selected_board and (self.metadata_working or self.details_data):
             return
         self.selected_board = base
@@ -638,18 +843,28 @@ class BoardManager(tk.Toplevel):
             widget.destroy()
         self.details_data = details
         self.current_base = split_fqbn(details['fqbn'])[0]
-        self.board_heading.configure(text=details.get('name') or self.current_base)
+        classic = self._classic_selection if self._classic_selection and self._classic_selection['fqbn'] == self.current_base else None
+        self.board_heading.configure(text=classic['name'] if classic else details.get('name') or self.current_base)
         self.app.__dict__.setdefault('_board_details_cache', {})[self.current_base] = details
         self.board_metadata.configure(text='%s  ·  версия пакета %s' % (self.current_base, details.get('version', '—')))
         remembered = self.app.config_data.get('board_profiles', {}).get(self.current_base, self.current_base)
         if split_fqbn(self.app.config_data['fqbn'])[0] == self.current_base:
             remembered = self.app.config_data['fqbn']
         _, overrides = split_fqbn(remembered)
+        skipped = []
+        if classic:
+            overrides, skipped = classic_profile_options(classic, details)
         values = option_defaults(details)
         self.invalid_options = False
         notice = 'Параметры сохраняются для текущего проекта и передаются при сборке и загрузке.\nПорт контроллера выбирается кнопкой «Компиляция + загрузка» (F8).'
+        if classic:
+            notice += '\nПрофиль Classic: ' + classic['name'] + '. Проверьте параметры перед применением.'
+            if classic.get('manual_mapping'):
+                notice += '\nИспользуется ручная привязка. Параметры Classic не перенесены.'
+            if skipped:
+                notice += '\nПараметры Classic без соответствия в установленном пакете: ' + ', '.join(skipped) + '. Использованы значения пакета.'
         if not self.board_tree.exists(self.current_base):
-            notice += '\nТекущая плата скрыта включённым фильтром FLProg; конфигурация доступна для просмотра.'
+            notice += '\nПлата скрыта текущим фильтром списка плат.'
         try:
             validate_options(details, overrides)
             values.update(overrides)
@@ -700,10 +915,16 @@ class BoardManager(tk.Toplevel):
         if self.mutations_blocked() or not self.details_data or self.invalid_options:
             return
         fqbn = self.chosen_fqbn()
-        name = self.details_data['name']
+        classic = self._classic_selection if self._classic_selection and self._classic_selection['fqbn'] == self.current_base else None
+        name = classic['name'] if classic else self.details_data['name']
         def accepted(_details):
             if self.selected_board != split_fqbn(fqbn)[0] or self.mutations_blocked():
                 return
+            labels = self.app.config_data.setdefault('classic_board_labels', {})
+            if classic:
+                labels[fqbn] = name
+            else:
+                labels.pop(fqbn, None)
             if self.app.apply_board_profile(fqbn, name) is False:
                 self.status.configure(text='Плата применена в текущем окне, но записать настройки не удалось.', fg=ERROR)
                 return

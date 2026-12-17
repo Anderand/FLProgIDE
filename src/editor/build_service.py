@@ -816,6 +816,28 @@ class BuildService:
                             if not any(path.is_file() for path in artifacts.iterdir()):
                                 result['code'] = -1
                                 raise ValueError('Сборка не экспортировала файлы прошивки; загрузка отменена.')
+                            # Filesystem replacement is restricted to opted-in C3 USB
+                            # sketches. Validate against the actual compiled table first.
+                            from webui_fs_upload import prepare_webui_upload
+                            fs = (prepare_webui_upload(fqbn, target, sketch, profile, artifacts,
+                                  command[0], config, run_step, emit)
+                                  if firmware_package is None else None)
+                            if fs:
+                                image, manifest = fs
+                                request = {'ready': threading.Event(), 'approved': False,
+                                           'offset': manifest['offset'], 'size': manifest['size']}
+                                self.events.put(('webui_confirm', request))
+                                while not request['ready'].wait(0.1):
+                                    self._check_cancelled()
+                                self._check_cancelled()
+                                if not request['approved']:
+                                    raise BuildCancelled('Загрузка отменена до записи LittleFS.')
+                                from webui_fs_upload import validate_image
+                                checked_image, checked_manifest = validate_image(
+                                    image.parent, profile['memory']['partitions']['csv'], artifacts)
+                                if checked_image != image or checked_manifest != manifest:
+                                    raise ValueError('Образ или manifest LittleFS изменился после подтверждения.')
+                                emit('Замена раздела WebUI LittleFS подтверждена пользователем.\n')
                             # Cancellation and upload transition share one lock. Once uploading
                             # is visible, cancel() rejects the request and the uploader runs to completion.
                             with self._state_lock:
@@ -836,6 +858,11 @@ class BuildService:
                                 else:
                                     arguments = upload_command(command[0], config,
                                         result['fqbn'], upload_sketch, artifacts, target, '--verbose' in command)
+                                    if fs:
+                                        # ESP32 platform upload.pattern_args appends
+                                        # upload.extra_flags after the application.
+                                        arguments.extend(['--upload-property', 'upload.extra_flags=0x%X %s' %
+                                            (manifest['offset'], subprocess.list2cmdline([str(image)]))])
                                     ota_password = (target.get('password') if target['protocol'] == 'network' else None)
                                     result['code'] = run_step(arguments, password=ota_password)
                             except Exception:

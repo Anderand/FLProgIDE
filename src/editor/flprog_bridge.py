@@ -19,8 +19,9 @@ from board_service import BoardService, split_fqbn
 from local_libraries import regular_library_files
 from deployment import (portable_defaults, app_data_root, runtime_paths,
                         load_user_settings, configure_temporary_directory)
-from flprog_transfer import (RECEIPT, compilation_profile, is_handoff_child, menu_input,
-                             preferences_file, tree_fingerprint, atomic_json_write,
+from flprog_transfer import (RECEIPT, compilation_profile, read_preferences, is_handoff_child, menu_input,
+                             confirmed_legacy_fqbn,
+                             optional_preferences_file, tree_fingerprint, atomic_json_write,
                              launch_result_path, validate_launch_request, LaunchRequestLock,
                              release_transfer_claim)
 from rt_hw_formatter import format_rt_hw_file
@@ -251,6 +252,56 @@ def wait_for_editor_open(result_path, request_id, project, process, timeout=30, 
     raise TimeoutError(error)
 
 
+def optional_compilation_profile(preferences, service, approvals=None):
+    """An unavailable board must not prevent opening the transferred sketch."""
+    values = read_preferences(preferences)
+    parts = [values.get(key, '') for key in ('target_package', 'target_platform', 'board')]
+    # Check every supplied identifier before treating an incomplete profile as absent.
+    identifiers = parts + [item for key, value in values.items() if key.startswith('custom_')
+                           for item in (key[7:], value)]
+    if any(item and (not re.fullmatch(r'[A-Za-z0-9_.-]+', item) or '..' in item)
+           for item in identifiers):
+        raise ValueError('Некорректный идентификатор платы или параметра в preferences.txt.')
+    if values.get('compiler.warning_level', 'default') not in ('none', 'default', 'more', 'all'):
+        raise ValueError('Неизвестный compiler.warning_level: ' + values['compiler.warning_level'])
+    if not all(parts):
+        return None, 'В preferences.txt отсутствует описание платы. Выберите плату вручную.'
+    try:
+        profile = compilation_profile(preferences, service)
+        approved = confirmed_legacy_fqbn(profile.get('legacy_confirmation'), approvals or {}, service)
+        if approved:
+            profile['fqbn'] = approved
+            profile.pop('board_defaults_warning', None)
+        return profile, ''
+    except ValueError as exc:
+        if str(exc).startswith(('Пакет платы не установлен:', 'Плата не найдена в установленном пакете:',
+                                'Пакет платы не поддерживает сохранённые параметры:')):
+            return None, str(exc)
+        raise
+
+
+def resolve_launch_fqbn(explicit, profile, configured, board_warning):
+    """An explicit board supersedes the Classic profile and its warning."""
+    if explicit is not None:
+        fqbn = explicit
+        board_warning = ''
+    elif board_warning:
+        return '', board_warning
+    else:
+        fqbn = profile['fqbn'] if profile else configured
+    if fqbn:
+        if fqbn != fqbn.strip() or fqbn.endswith(':'):
+            raise ValueError('Неверный идентификатор платы: ' + fqbn)
+        base, options = split_fqbn(fqbn)
+        identifiers = base.split(':') + list(options) + list(options.values())
+        if len(base.split(':')) != 3 or any(not re.fullmatch(r'[A-Za-z0-9_.-]+', item) or '..' in item
+                                          for item in identifiers):
+            raise ValueError('Неверный идентификатор платы: ' + fqbn)
+    elif explicit is not None:
+        raise ValueError('Пустой идентификатор платы --fqbn.')
+    return fqbn, board_warning
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Приём кода от FLProg для «Среда прошивки для FLProg»')
     parser.add_argument('sketch', nargs='?', help='Путь к .ino или папке обмена; без аргумента берётся handoff.json')
@@ -281,21 +332,24 @@ def main(argv=None):
         source = (menu_input(args.sketch, incoming, preferences_fallback) if args.flprog_menu
                   else find_input(args.sketch, incoming))
         profile = None
+        board_warning = ''
         preferences_template = None
         if args.flprog_menu:
-            selected_preferences = preferences_file(source.parent, preferences_fallback)
-            preferences_bytes = selected_preferences.read_bytes()
-            service = BoardService(editor_settings['arduino_cli'], editor_settings['cli_config'], logs / 'studio')
-            profile = compilation_profile(selected_preferences, service)
-            if selected_preferences.read_bytes() != preferences_bytes:
-                raise ValueError('Настройки платы изменились во время приёма; повторите передачу.')
-            if selected_preferences.parent.resolve() != source.parent.resolve():
-                preferences_template = (selected_preferences, preferences_bytes)
-        fqbn = args.fqbn or (profile['fqbn'] if profile else settings.get('fqbn', ''))
-        if mode == 'compile' and not fqbn:
+            selected_preferences = optional_preferences_file(source.parent, preferences_fallback)
+            if selected_preferences is None:
+                board_warning = 'Файл preferences.txt отсутствует. Выберите плату вручную.'
+            else:
+                preferences_bytes = selected_preferences.read_bytes()
+                service = BoardService(editor_settings['arduino_cli'], editor_settings['cli_config'], logs / 'studio')
+                profile, board_warning = optional_compilation_profile(selected_preferences, service,
+                    editor_settings.get('legacy_board_approvals', {}))
+                if selected_preferences.read_bytes() != preferences_bytes:
+                    raise ValueError('Настройки платы изменились во время приёма; повторите передачу.')
+                if selected_preferences.parent.resolve() != source.parent.resolve():
+                    preferences_template = (selected_preferences, preferences_bytes)
+        fqbn, board_warning = resolve_launch_fqbn(args.fqbn, profile, settings.get('fqbn', ''), board_warning)
+        if mode == 'compile' and not fqbn and not board_warning:
             raise ValueError('Для автоматической сборки укажите --fqbn или fqbn в config/handoff.json.')
-        if fqbn:
-            split_fqbn(fqbn)
         # Explicit FLProg paths are always imported as a complete, fingerprinted
         # snapshot. They may be unrelated folders or standalone .ino files; only
         # an owned prj_N child of the configured incoming handoff may be claimed.
@@ -308,6 +362,10 @@ def main(argv=None):
                                         claim=claim, preferences_template=preferences_template)
         record.update(mode=mode, fqbn=fqbn, compilation=profile,
                       keep_generated_projects=settings['keep_generated_projects'])
+        if profile and profile.get('board_defaults_warning') and fqbn == profile.get('fqbn'):
+            record['board_defaults_warning'] = profile['board_defaults_warning']
+        if board_warning:
+            record['board_warning'] = board_warning
         atomic_json_write(project.parent.parent / 'handoff.json', record)
         if mode != 'prepare':
             pythonw = ROOT / 'runtime/pythonw.exe'
@@ -316,7 +374,7 @@ def main(argv=None):
             command = [str(pythonw), '-I', '-B', '-X', 'utf8', str(SOURCE / 'launcher.py'), '--project', str(project)]
             if fqbn:
                 command += ['--fqbn', fqbn]
-            if mode == 'compile':
+            if mode == 'compile' and fqbn:
                 command.append('--compile')
             if args.flprog_menu:
                 command.append('--flprog-menu')
