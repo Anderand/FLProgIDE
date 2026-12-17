@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import re
 import subprocess
@@ -14,6 +15,8 @@ from shared_build_cache import cache_maintenance_lock
 PROFILE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 TEMP_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 PROFILE_CACHE_LIMIT_BYTES = 1024 * 1024 * 1024
+EXACT_CACHE_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
+EXACT_CACHE_MAX_ENTRIES = 16
 KEEP_NEWEST_PROFILES = 3
 KEEP_NEWEST_COMPILER_OBJECTS = 3
 _REPARSE_POINT = 0x400
@@ -147,7 +150,8 @@ def inspect_cache(root=None) -> dict:
     """Return cache size and item counts, recording per-cache inspection errors."""
     storage, profiles, compiler = _cache_paths(root)
     result = {'ok': True, 'caches': {}, 'errors': []}
-    for name, path in (('shared_inputs', profiles), ('compiler', compiler)):
+    for name, path in (('shared_inputs', profiles), ('compiler', compiler),
+                       ('exact_artifacts', storage / 'build' / 'exact-artifacts')):
         try:
             _safe_tree(path, storage)
             size, files = _measure(path)
@@ -159,7 +163,7 @@ def inspect_cache(root=None) -> dict:
 
 
 def _clear_caches_locked(root=None) -> dict:
-    """Manually clear only shared-input profiles and compiler object cache."""
+    """Manually clear disposable build caches after checking active builds."""
     storage, profiles, compiler = _cache_paths(root)
     result = {'ok': True, 'bytes_removed': 0, 'files_removed': 0,
               'removed': [], 'skipped': [], 'errors': []}
@@ -195,7 +199,8 @@ def _clear_caches_locked(root=None) -> dict:
         result['errors'].append({'name': 'shared_inputs', 'path': str(profiles),
                                  'error': 'Could not verify shared-input profile locks: ' + str(exc)})
         return result
-    for name, path in (('shared_inputs', profiles), ('compiler', compiler)):
+    for name, path in (('shared_inputs', profiles), ('compiler', compiler),
+                       ('exact_artifacts', storage / 'build' / 'exact-artifacts')):
         try:
             _safe_tree(path, storage)
             byte_count, file_count = _remove_tree(path)
@@ -309,6 +314,61 @@ def _prune_temp_root(storage: Path, path: Path, now: float):
     return summary
 
 
+def _exact_entries(storage: Path, root: Path):
+    """List only complete cache entries with the expected on-disk layout."""
+    _safe_tree(root, storage)
+    if not root.exists():
+        return []
+    entries = []
+    for item in root.iterdir():
+        if not item.is_dir() or not re.fullmatch(r'[0-9a-f]{64}', item.name):
+            continue
+        _safe_tree(item, storage)
+        if {child.name for child in item.iterdir()} != {'manifest.json', 'payload'}:
+            continue
+        manifest = item / 'manifest.json'
+        payload = item / 'payload'
+        if not manifest.is_file() or not payload.is_dir() or manifest.stat().st_size > 1024 * 1024:
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding='utf-8'))
+            if not isinstance(data, dict) or not data or not all(
+                    isinstance(name, str) and isinstance(value, list) and len(value) == 2 and
+                    isinstance(value[0], int) and isinstance(value[1], str) and
+                    re.fullmatch(r'[0-9a-f]{64}', value[1])
+                    for name, value in data.items()):
+                continue
+        except (ValueError, OSError, UnicodeError):
+            continue
+        size, count = _measure(item)
+        entries.append((manifest.stat().st_mtime, item, size, count))
+    return sorted(entries, key=lambda entry: (entry[0], entry[1].name))
+
+
+def _prune_exact_artifacts(storage: Path, root: Path, now: float):
+    summary = {'bytes_removed': 0, 'files_removed': 0, 'removed': [],
+               'skipped': [], 'errors': []}
+    try:
+        entries = _exact_entries(storage, root)
+        total = sum(entry[2] for entry in entries)
+        count = len(entries)
+        for stamp, item, size, _files in entries:
+            stale = now - stamp > PROFILE_MAX_AGE_SECONDS
+            if not stale and count <= EXACT_CACHE_MAX_ENTRIES and total <= EXACT_CACHE_LIMIT_BYTES:
+                break
+            _safe_tree(item, storage)
+            byte_count, file_count = _remove_tree(item)
+            total -= size
+            count -= 1
+            summary['bytes_removed'] += byte_count
+            summary['files_removed'] += file_count
+            summary['removed'].append({'path': str(item), 'bytes': byte_count, 'files': file_count,
+                                       'reason': 'age' if stale else 'size_limit'})
+    except Exception as exc:
+        summary['errors'].append({'path': str(root), 'error': str(exc)})
+    return summary
+
+
 def _compiler_objects(storage: Path, compiler: Path, category: str):
     root = compiler / category
     _safe_tree(root, storage)
@@ -327,6 +387,18 @@ def _compiler_objects(storage: Path, compiler: Path, category: str):
                 latest_mtime = max(latest_mtime, (Path(parent) / child).stat().st_mtime)
         objects.append((latest_mtime, item))
     return sorted(objects, key=lambda value: (value[0], value[1].name.casefold()))
+
+
+def _compiler_sketch_objects(storage: Path, compiler: Path):
+    """Collect sketch caches from the default and isolated property profiles."""
+    roots = [compiler]
+    variants = compiler / 'variants'
+    _safe_tree(variants, storage)
+    if variants.exists():
+        roots.extend(item for item in variants.iterdir()
+                     if item.is_dir() and re.fullmatch(r'[0-9a-f]{64}', item.name))
+    objects = [entry for root in roots for entry in _compiler_objects(storage, root, 'sketches')]
+    return sorted(objects, key=lambda value: (value[0], str(value[1]).casefold()))
 
 
 def _prune_total_cache(storage: Path, profiles: Path, compiler: Path,
@@ -350,30 +422,42 @@ def _prune_total_cache(storage: Path, profiles: Path, compiler: Path,
             summary['skipped'].append({'reason': 'profile_locked', 'profiles': locked_profiles})
             return summary
         _safe_tree(compiler, storage)
+        exact = storage / 'build' / 'exact-artifacts'
+        _safe_tree(exact, storage)
         profile_bytes = _measure(profiles)[0]
         compiler_bytes = _measure(compiler)[0]
-        total_bytes = profile_bytes + compiler_bytes
+        total_bytes = profile_bytes + compiler_bytes + _measure(exact)[0]
         summary['bytes_before'] = total_bytes
-        for category in ('sketches', 'cores'):
-            if total_bytes <= limit_bytes:
-                break
-            objects = _compiler_objects(storage, compiler, category)
-            # Preserve the three most recently used objects in every category.
-            candidates = objects[:-KEEP_NEWEST_COMPILER_OBJECTS]
-            for _last_used, item in candidates:
+        if total_bytes > limit_bytes:
+            entries = _exact_entries(storage, exact)
+            # Retain the three newest exact builds, as for compiler objects.
+            for _stamp, item, _size, _files in entries[:-KEEP_NEWEST_COMPILER_OBJECTS]:
                 if total_bytes <= limit_bytes:
                     break
-                if _profile_locked(item):
-                    summary['skipped'].append({'path': str(item), 'reason': 'locked'})
-                    continue
                 _safe_tree(item, storage)
                 byte_count, file_count = _remove_tree(item)
                 total_bytes -= byte_count
                 summary['bytes_removed'] += byte_count
                 summary['files_removed'] += file_count
                 summary['removed'].append({'path': str(item), 'name': item.name,
-                    'category': category, 'bytes': byte_count, 'files': file_count,
+                    'category': 'exact_artifacts', 'bytes': byte_count, 'files': file_count,
                     'reason': 'total_cache_limit'})
+        # Keep core archives until an explicit clear, even above the soft quota.
+        objects = _compiler_sketch_objects(storage, compiler) if total_bytes > limit_bytes else []
+        for _last_used, item in objects[:-KEEP_NEWEST_COMPILER_OBJECTS]:
+            if total_bytes <= limit_bytes:
+                break
+            if _profile_locked(item):
+                summary['skipped'].append({'path': str(item), 'reason': 'locked'})
+                continue
+            _safe_tree(item, storage)
+            byte_count, file_count = _remove_tree(item)
+            total_bytes -= byte_count
+            summary['bytes_removed'] += byte_count
+            summary['files_removed'] += file_count
+            summary['removed'].append({'path': str(item), 'name': item.name,
+                'category': 'sketches', 'bytes': byte_count, 'files': file_count,
+                'reason': 'total_cache_limit'})
         summary['bytes_after'] = total_bytes
         if total_bytes > limit_bytes:
             summary['skipped'].append({'reason': 'soft_limit_unmet',
@@ -405,6 +489,7 @@ def _prune_stale_locked(root=None, *, now=None, profile_limit_mib=1024,
                 'skipped': skipped, 'errors': [], 'details': {}}
     details = {
         'shared_inputs': _prune_profiles(storage, profiles, now, limit_bytes),
+        'exact_artifacts': _prune_exact_artifacts(storage, storage / 'build' / 'exact-artifacts', now),
         'upload_artifacts': _prune_temp_root(storage, storage / 'build' / 'upload-artifacts', now),
         'ready_upload_artifacts': _prune_temp_root(storage, storage / 'build' / 'ready-upload-artifacts', now),
         'export_staging': _prune_temp_root(storage, storage / 'build' / 'export-staging', now),

@@ -12,8 +12,11 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 _MIB = 1024 * 1024
-_MEMORY_RESERVE_MIB = 1536
-_MEMORY_PER_JOB_MIB = 1280
+# Compiler processes generally use less than their worst-case peak. Leave a
+# host reserve and budget each job against both physical and commit headroom.
+# Explicit host OOM failures can be retried by the build runner at lower jobs.
+_MEMORY_RESERVE_MIB = 1024
+_MEMORY_PER_JOB_MIB = 512
 
 
 @dataclass(frozen=True)

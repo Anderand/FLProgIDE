@@ -1,6 +1,6 @@
 # FLProg IDE
 
-**Версия 0.18.5** · [Предыдущий релиз и контрольные суммы](https://github.com/Anderand/FLProgIDE/releases/tag/v0.18.3) · [Инструкция по установке](packaging/portable/INSTALL-RU.txt) · [Проверка 0.18.3](docs/0.18.3-results-ru.md) · [Состав переносимой сборки](packaging/README.md)
+**Версия 0.18.7** · [Предыдущий релиз и контрольные суммы](https://github.com/Anderand/FLProgIDE/releases/tag/v0.18.3) · [Инструкция по установке](packaging/portable/INSTALL-RU.txt) · [Проверка 0.18.3](docs/0.18.3-results-ru.md) · [Состав переносимой сборки](packaging/README.md)
 
 - [Полная версия для Windows x64](https://github.com/Anderand/FLProgIDE/releases/download/v0.18.3/FLProgIDE_0.18.3_Windows_Portable_2026-12-12.zip) — для первой установки и обновления с версий до 0.18.2.
 - [Обновление с 0.18.2 до 0.18.3](https://github.com/Anderand/FLProgIDE/releases/download/v0.18.3/FLProgIDE_0.18.2_to_0.18.3_Update.zip) — закройте IDE, скопируйте папку `FLProgIDE` из ZIP в `bin` с объединением папок и заменой файлов. Сохраните существующие каталоги `runtime` и `tools`.

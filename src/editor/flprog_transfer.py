@@ -147,16 +147,50 @@ def compilation_profile(path, board_service):
     details = board_service.details(base)
     options = option_defaults(details)
     prefix = parts[2] + '_'
-    mismatched = sorted(key[7:] for key, value in preferences.items()
-                        if key.startswith('custom_') and not value.startswith(prefix))
+    selected, foreign_defaults, mismatched = {}, set(), []
+    source_boards, source_details = None, {}
+    for key, raw in preferences.items():
+        if not key.startswith('custom_'):
+            continue
+        key = key[7:]
+        if raw.startswith(prefix):
+            selected[key] = raw[len(prefix):]
+            continue
+        # Classic can retain menu values from a previously selected board.
+        # Accept them only when that board and its exact menu value are known.
+        if source_boards is None:
+            try:
+                source_boards = [b['fqbn'] for b in board_service.boards()
+                                 if b['fqbn'].startswith(':'.join(parts[:2]) + ':')]
+            except TypeError:
+                source_boards = []
+        matches = [fqbn for fqbn in source_boards
+                   if raw.startswith(fqbn.rsplit(':', 1)[-1] + '_')]
+        if not matches:
+            mismatched.append(key)
+            continue
+        source = max(matches, key=len)
+        if source not in source_details:
+            source_details[source] = board_service.details(source)
+        source_options = {o['option']: {v['value'] for v in o['values']}
+                          for o in source_details[source].get('config_options', [])}
+        value = raw[len(source.rsplit(':', 1)[-1]) + 1:]
+        if value not in source_options.get(key, set()):
+            mismatched.append(key)
+            continue
+        if option_defaults(source_details[source]).get(key) == value:
+            foreign_defaults.add(key)
+        else:
+            # A value from another board may have different hardware semantics,
+            # even when the target exposes the same menu and value.
+            mismatched.append(key)
     if mismatched:
-        raise ValueError('Пакет платы не поддерживает сохранённые параметры: ' + ', '.join(mismatched))
-    selected = {key[7:]: value[len(prefix):] for key, value in preferences.items()
-                if key.startswith('custom_') and value.startswith(prefix)}
+        raise ValueError('Пакет платы не поддерживает сохранённые параметры: ' + ', '.join(sorted(mismatched)))
     supported = {item['option'] for item in details.get('config_options', [])}
-    skipped = sorted(key for key, value in selected.items() if key not in supported and value == 'default')
+    skipped = sorted(foreign_defaults | {key for key, value in selected.items()
+                                        if key not in supported and value == 'default'})
     for key in skipped:
-        del selected[key]
+        selected.pop(key, None)
     validate_options(details, selected)
     options.update(selected)
     warnings = preferences.get('compiler.warning_level', 'default')
@@ -165,11 +199,14 @@ def compilation_profile(path, board_service):
     profile = {'fqbn': make_fqbn(base, options), 'board_name': details['name'],
                'warnings': warnings, 'verbose': preferences.get('build.verbose', 'false').lower() == 'true'}
     if skipped:
-        profile['legacy_confirmation'] = {'source_fqbn': make_fqbn(base, {key[7:]: value[len(prefix):]
+        profile['legacy_confirmation'] = {'source_fqbn': make_fqbn(base, {key[7:]: value
             for key, value in preferences.items() if key.startswith('custom_')}),
             'core_version': details.get('version', ''), 'skipped_keys': skipped}
-        profile['board_defaults_warning'] = ('Пакет не поддерживает параметры Classic: ' + ', '.join(skipped) +
-            '. Используются значения по умолчанию пакета. Проверьте и примените параметры платы перед сборкой.')
+        reason = ('Параметры Classic от другой платы или без поддержки в пакете: ' if foreign_defaults
+                  else 'Пакет не поддерживает параметры Classic: ')
+        profile['board_defaults_warning'] = (reason + ', '.join(skipped) +
+            '. Используются значения по умолчанию пакета. Проверьте и примените параметры платы перед сборкой. '
+            'Сохранённые значения: ' + ', '.join(key + '=' + preferences['custom_' + key] for key in skipped) + '.')
     return profile
 
 

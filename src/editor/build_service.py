@@ -23,6 +23,9 @@ from firmware_manager import resolve_profile, memory_plan, inspect_package, vali
 from owned_process import spawn_owned_process, terminate_owned_tree, close_owned_tree
 from local_libraries import compile_library_arguments, remap_project_library_arguments
 from build_jobs import plan_jobs, format_jobs, is_host_oom
+from esp32_core import normalize_esp32_core_version, esp32_core_config, esp32_core_status
+from core_cache_config import prepare_core_cache_config
+from exact_build_cache import ExactBuildCache, build_input_key
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?:\s*(fatal error|error|warning|note):\s*(.*)$")
@@ -35,6 +38,15 @@ NETWORK_AMBIGUOUS_TYPE = re.compile(r"\bFLProgNetworkInterface\b")
 NETWORK_OTA_TOKEN = re.compile(r"\b(?:FLProgOTA|FLProgNetworkOta(?:Wiznet|Stm32Wiznet)?|FLProgOtaUniversalBlock|ArduinoOTA)\b")
 NETWORK_EXTRA_FLAGS_PROPERTY = re.compile(r"(?:^|\.)compiler\.cpp\.extra_flags\s*=(.*)$")
 MAX_OTA_PASSWORD_BYTES = 4096
+
+
+def _optional_build_input_key(command, sketch, emit):
+    """Cache inspection must never prevent an ordinary compilation."""
+    try:
+        return build_input_key(command, sketch)
+    except Exception as exc:
+        emit('Не удалось проверить кэш повторной сборки: %s\n' % exc)
+        return None
 
 
 def spawn_upload_process(arguments, password=None, **popen_options):
@@ -402,7 +414,7 @@ class BuildService:
         self.events.put(('stage', 'Завершение…'))
 
     def start(self, cli, config, fqbn, jobs, project, kind, libraries=None, warnings=None, verbose=False, cache_root=None, upload=None,
-              memory_policy=None, firmware_package=None):
+              memory_policy=None, firmware_package=None, esp32_core_version=None):
         with self._state_lock:
             if self._stage not in ('idle', 'finished'):
                 return False
@@ -412,6 +424,7 @@ class BuildService:
             raise ValueError('Для операции выберите проект или проверенный пакет прошивки.')
         if kind == 'uf2' and split_fqbn(fqbn)[0].split(':')[1] != 'rp2040':
             raise ValueError('Режим загрузки UF2 доступен только для семейства RP2040.')
+        core_version = normalize_esp32_core_version(esp32_core_version) if fqbn.startswith('esp32:esp32:') else None
         command = [str(cli), "compile", "--config-file", str(config), "--fqbn", fqbn,
                    "--jobs", str(jobs)]
         if warnings in ('none', 'default', 'more', 'all'):
@@ -445,11 +458,13 @@ class BuildService:
             self.events.put(('stage', 'Подготовка сборки…'))
         self.thread = threading.Thread(target=self._run,
             args=(command, Path(project) if project is not None else None, kind, cache_root, target,
-                  memory_policy, Path(firmware_package) if firmware_package is not None else None, cancel_event), daemon=True)
+                  memory_policy, Path(firmware_package) if firmware_package is not None else None, cancel_event,
+                  core_version), daemon=True)
         self.thread.start()
         return True
 
-    def _run(self, command, project, kind, cache_root=None, target=None, memory_policy=None, firmware_package=None, cancel_event=None):
+    def _run(self, command, project, kind, cache_root=None, target=None, memory_policy=None, firmware_package=None, cancel_event=None,
+             esp32_core_version=None):
         if cancel_event is None:
             cancel_event = threading.Event()
         self._cancel_event = cancel_event
@@ -472,9 +487,25 @@ class BuildService:
         result['requested_jobs'] = requested_jobs
         result['jobs'] = requested_jobs
         result['compile_attempts'] = 0
+        result['job_attempts'] = []
         activity_lock = None
         activity_entered = False
         try:
+            if esp32_core_version is not None:
+                if firmware_package is not None:
+                    manifest = json.loads((Path(firmware_package) / 'flp2-export.json').read_text(encoding='utf-8-sig'))
+                    esp32_core_version = normalize_esp32_core_version(manifest.get('esp32_core_version'))
+                config_index = command.index('--config-file') + 1
+                status = esp32_core_status(command[config_index], esp32_core_version,
+                                           fqbn=result['fqbn'], cli=command[0])
+                if not status['available']:
+                    raise ValueError(status['reason'])
+                result['effective_fqbn'] = status['effective_fqbn']
+                result['esp32_option_notes'] = status['option_notes']
+                command[command.index('--fqbn') + 1] = result['effective_fqbn']
+                command[config_index] = str(esp32_core_config(command[config_index], esp32_core_version,
+                    cli=command[0], fqbn=result['effective_fqbn']))
+                result['esp32_core_version'] = esp32_core_version
             config_value = command[command.index('--config-file') + 1]
             profile_key = {'configuration': os.path.normcase(os.path.abspath(config_value)),
                            'fqbn': result['fqbn'],
@@ -506,6 +537,9 @@ class BuildService:
                     network = select_network_build_properties(project, fqbn, library_roots)
                     if (network['profile'] is not None or network['ota'] is not None) and _network_extra_flags_are_empty(config, fqbn):
                         add_network_build_properties(command, network)
+                if firmware_package is None:
+                    command = prepare_core_cache_config(command)
+                    config = command[command.index('--config-file') + 1]
                 app_root = self.log_dir.parent.parent.resolve()
                 profile = None
                 if target or kind in ('export', 'uf2'):
@@ -520,6 +554,8 @@ class BuildService:
                         cache_root = app_root / 'build/shared-inputs'
                     except ValueError:
                         pass
+                for note in result.get('esp32_option_notes', []):
+                    emit('Параметр ESP32: %s.\n' % note)
                 result['stage_seconds']['preparation'] = round(time.perf_counter() - stage_started, 3)
                 if cache_root and firmware_package is None:
                     wait_started = time.perf_counter()
@@ -651,11 +687,38 @@ class BuildService:
                         artifacts = wrapper / 'payload'
                         artifacts.mkdir()
                         actual.extend(['--output-dir', str(artifacts)])
+                    # Key the synchronized inputs used by the compiler. Output paths
+                    # and scheduling do not identify the compiled firmware.
+                    cache_command = list(actual)
+                    if '--output-dir' in cache_command:
+                        index = cache_command.index('--output-dir')
+                        del cache_command[index:index + 2]
+                    exact_cache = None
+                    cache_hit = False
+                    # Only ESP32 outputs have been verified for reuse. Other
+                    # platforms may rewrite compiler properties after this point.
+                    if workspace and firmware_package is None and fqbn.casefold().startswith('esp32:esp32:'):
+                        key = _optional_build_input_key(cache_command, sketch, emit)
+                        if key:
+                            exact_cache = ExactBuildCache(app_root / 'build/exact-artifacts', key)
+                            if not target and kind not in ('export', 'uf2'):
+                                artifacts = Path(artifacts_context.enter_context(
+                                    tempfile.TemporaryDirectory(prefix='build-artifacts-')))
+                                actual.extend(['--output-dir', str(artifacts)])
+                            cache_hit = exact_cache.restore(artifacts)
+                            if cache_hit:
+                                if _optional_build_input_key(cache_command, sketch, emit) != key:
+                                    raise ValueError('Входные данные изменились при чтении кэша; повторите сборку.')
+                                result['exact_build_cache_hit'] = True
+                                emit('Повторная сборка: использованы проверенные файлы для неизменных входных данных.\n')
                     def run_step(arguments, password=None):
                         self._check_cancelled()
+                        if cache_hit and len(arguments) > 1 and arguments[1] == 'compile':
+                            return 0
                         emit(subprocess.list2cmdline(arguments) + '\n\n')
                         if len(arguments) > 1 and arguments[1] == 'compile':
                             result['compile_attempts'] += 1
+                            result['job_attempts'].append(result['jobs'])
                         process = self._spawn_upload_process(arguments, password=password, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -808,6 +871,12 @@ class BuildService:
                                            if item.is_file() and item.suffix.casefold() == '.uf2']
                             if len(uf2_outputs) != 1:
                                 raise ValueError('Сборка UF2 должна создать ровно один файл .uf2.')
+                    if (exact_cache and not cache_hit and result['code'] == 0
+                            and _optional_build_input_key(cache_command, sketch, emit) == key):
+                        try:
+                            exact_cache.store(artifacts)
+                        except Exception as exc:
+                            emit('Не удалось сохранить кэш повторной сборки: %s\n' % exc)
                     if target and result['code'] != 0:
                         self._enter_finalizing()
                     if target:
@@ -819,11 +888,14 @@ class BuildService:
                             # Filesystem replacement is restricted to opted-in C3 USB
                             # sketches. Validate against the actual compiled table first.
                             from webui_fs_upload import prepare_webui_upload
-                            fs = (prepare_webui_upload(fqbn, target, sketch, profile, artifacts,
+                            fs = (prepare_webui_upload(result.get('effective_fqbn', fqbn), target, sketch, profile, artifacts,
                                   command[0], config, run_step, emit)
                                   if firmware_package is None else None)
                             if fs:
                                 image, manifest = fs
+                                from webui_fs_upload import compiled_partition_table, validate_image
+                                layout = compiled_partition_table(artifacts)
+                                layout_hash = hashlib.sha256(layout.read_bytes()).digest()
                                 request = {'ready': threading.Event(), 'approved': False,
                                            'offset': manifest['offset'], 'size': manifest['size']}
                                 self.events.put(('webui_confirm', request))
@@ -832,9 +904,11 @@ class BuildService:
                                 self._check_cancelled()
                                 if not request['approved']:
                                     raise BuildCancelled('Загрузка отменена до записи LittleFS.')
-                                from webui_fs_upload import validate_image
+                                checked_layout = compiled_partition_table(artifacts)
+                                if checked_layout != layout or hashlib.sha256(checked_layout.read_bytes()).digest() != layout_hash:
+                                    raise ValueError('Таблица разделов изменилась после подтверждения.')
                                 checked_image, checked_manifest = validate_image(
-                                    image.parent, profile['memory']['partitions']['csv'], artifacts)
+                                    image.parent, checked_layout, artifacts)
                                 if checked_image != image or checked_manifest != manifest:
                                     raise ValueError('Образ или manifest LittleFS изменился после подтверждения.')
                                 emit('Замена раздела WebUI LittleFS подтверждена пользователем.\n')
@@ -852,12 +926,12 @@ class BuildService:
                                 if target['protocol'].startswith('stm32_'):
                                     from stm32_service import execute_upload
                                     result['code'] = execute_upload(command[0], command[command.index('--config-file') + 1],
-                                        result['fqbn'], upload_sketch, artifacts, target, emit)
+                                        result.get('effective_fqbn', result['fqbn']), upload_sketch, artifacts, target, emit)
                                     if result['code'] == 0 and target['protocol'] == 'stm32_ota':
                                         result['upload_outcome'] = 'staged'
                                 else:
                                     arguments = upload_command(command[0], config,
-                                        result['fqbn'], upload_sketch, artifacts, target, '--verbose' in command)
+                                        result.get('effective_fqbn', result['fqbn']), upload_sketch, artifacts, target, '--verbose' in command)
                                     if fs:
                                         # ESP32 platform upload.pattern_args appends
                                         # upload.extra_flags after the application.
@@ -885,7 +959,8 @@ class BuildService:
                             export_started = time.perf_counter()
                             try:
                                 export_dir, export_files = publish_payload(artifacts, app_root, project,
-                                    result['fqbn'], stamp, result['compile_seconds'])
+                                    result['fqbn'], stamp, result['compile_seconds'],
+                                    esp32_core_version=result.get('esp32_core_version'))
                             except Exception:
                                 result['code'] = -1
                                 raise

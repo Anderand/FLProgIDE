@@ -21,15 +21,29 @@ class BuildJobsTests(unittest.TestCase):
                 mock.patch.object(build_jobs, '_available_memory_mib', return_value=(6000, 4000)), \
                 mock.patch.object(build_jobs.os, 'name', 'nt'):
             plan = build_jobs.plan_jobs(0)
-        self.assertEqual(plan.jobs, 1)  # min(6000, 4000), less reserve + one job
+        self.assertEqual(plan.jobs, 5)  # commit headroom limits the budget
         self.assertEqual(plan.requested, 0)
 
     def test_zero_at_budget_and_cpu_limit(self):
         with mock.patch.object(build_jobs, '_positive_cpu_count', return_value=3), \
-                mock.patch.object(build_jobs, '_available_memory_mib', return_value=(1536 + 1280 * 9, 9000)), \
+                mock.patch.object(build_jobs, '_available_memory_mib', return_value=(1024 + 512 * 9, 9000)), \
                 mock.patch.object(build_jobs.os, 'name', 'nt'):
             plan = build_jobs.plan_jobs()
         self.assertEqual(plan.jobs, 3)
+
+    def test_typical_available_memory_uses_more_cores(self):
+        with mock.patch.object(build_jobs, '_positive_cpu_count', return_value=28), \
+                mock.patch.object(build_jobs, '_available_memory_mib', return_value=(5643, 12000)), \
+                mock.patch.object(build_jobs.os, 'name', 'nt'):
+            self.assertEqual(build_jobs.plan_jobs().jobs, 9)
+
+    def test_memory_budget_boundaries(self):
+        for memory, expected in ((0, 1), (1024, 1), (1535, 1), (1536, 1),
+                                 (2047, 1), (2048, 2), (2560, 3)):
+            with self.subTest(memory=memory), \
+                    mock.patch.object(build_jobs, '_positive_cpu_count', return_value=28), \
+                    mock.patch.object(build_jobs, '_available_memory_mib', return_value=(memory, memory)):
+                self.assertEqual(build_jobs.plan_jobs().jobs, expected)
 
     def test_commit_zero_still_counts_as_a_valid_metric(self):
         with mock.patch.object(build_jobs, '_positive_cpu_count', return_value=8), \

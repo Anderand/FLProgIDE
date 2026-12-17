@@ -7,6 +7,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from project_core_settings import load_project_core
+from esp32_core import DEFAULT_ESP32_CORE_VERSION, esp32_core_status
 from board_service import BoardService, is_flprog_board, make_fqbn, option_defaults, parse_urls, split_fqbn, validate_options, version_key
 from classic_boards import classic_options, resolve_classic_root
 from editor_widgets import ACCENT, BG, FG, MUTED, PANEL
@@ -85,6 +87,11 @@ class BoardManager(tk.Toplevel):
         self.service = app._board_service
         self.metadata_lock = app._board_metadata_lock
         self.service_key = service_key
+        try:
+            self.core_version = load_project_core(app.project)
+        except (OSError, ValueError):
+            self.core_version = DEFAULT_ESP32_CORE_VERSION
+        self.catalog_key = (service_key, self.core_version)
         self.title('Платы и пакеты · Среда прошивки для FLProg')
         self.configure(bg=SURFACE)
         width, height = min(1160, self.winfo_screenwidth()-80), min(840, self.winfo_screenheight()-100)
@@ -151,7 +158,7 @@ class BoardManager(tk.Toplevel):
         self.grab_set()
         self.poll_job = self.after(70, self.poll)
         cached = getattr(app, '_board_catalog_cache', None)
-        if getattr(app, '_board_catalog_key', service_key) != service_key:
+        if getattr(app, '_board_catalog_key', None) != self.catalog_key:
             cached = None
         if self.compile_busy:
             if cached:
@@ -162,10 +169,10 @@ class BoardManager(tk.Toplevel):
             self.update_controls()
         elif cached:
             self.loaded_catalog(cached)
-            self.request_metadata('Проверяю актуальность списка плат', self.service.catalog,
+            self.request_metadata('Проверяю актуальность списка плат', self.project_catalog,
                                   self.refresh_catalog_if_changed, kind='catalog_refresh')
         else:
-            self.request_metadata('Читаю список установленных плат', self.service.catalog,
+            self.request_metadata('Читаю список установленных плат', self.project_catalog,
                                   self.loaded_catalog, kind='catalog')
 
     def label(self, parent, text, **kw):
@@ -209,6 +216,9 @@ class BoardManager(tk.Toplevel):
         self.board_count = self.label(left, '', fg=MUTED, font=FONT_SMALL)
         self.board_count.pack(anchor='w', pady=6)
         self.button(left, '+ Установить поддержку плат', lambda: self.book.select(1)).pack(anchor='w')
+        if getattr(self.app, '_esp32_core_unlocked', False):
+            from esp32_core_dialog import show_core_dialog
+            self.button(left, 'Ядро Arduino ESP32…', lambda: show_core_dialog(self, self.app)).pack(anchor='w', pady=(8, 0))
         self.board_heading = self.label(right, 'Выберите плату', font=FONT_HEADING, anchor='w')
         self.board_heading.pack(fill='x')
         self.board_metadata = self.label(right, '', fg=MUTED, font=FONT_SMALL, anchor='w', justify='left', wraplength=580)
@@ -341,7 +351,7 @@ class BoardManager(tk.Toplevel):
     def refresh_classic_boards(self):
         if self.working or self.compile_busy or self.app.busy:
             return
-        self.request_metadata('Читаю платы Classic', self.service.catalog, self.loaded_catalog, kind='catalog_refresh')
+        self.request_metadata('Читаю платы Classic', self.project_catalog, self.loaded_catalog, kind='catalog_refresh')
 
     def save_classic_mapping(self, key, fqbn):
         if self.mutations_blocked() or self.metadata_working or not key:
@@ -527,7 +537,7 @@ class BoardManager(tk.Toplevel):
         sketchbook = self.app.config_data.get('sketchbook_dir')
         def worker():
             try:
-                result, error = self.service.local_catalog(packages, sketchbook), None
+                result, error = self.project_catalog((packages, sketchbook)), None
             except Exception as exc:
                 result, error = None, str(exc)
             self.tasks.put(('local_result', (self.loaded_catalog, result, error)))
@@ -577,7 +587,7 @@ class BoardManager(tk.Toplevel):
                 self._start_pending_metadata()
                 if not self.metadata_working and self.catalog_refresh_pending:
                     self.catalog_refresh_pending = False
-                    self.request_metadata('Проверяю актуальность списка плат', self.service.catalog,
+                    self.request_metadata('Проверяю актуальность списка плат', self.project_catalog,
                                           self.refresh_catalog_if_changed, kind='catalog_refresh')
                 if not self.metadata_working and not self.working and not error:
                     self.load_visible_page()
@@ -634,10 +644,41 @@ class BoardManager(tk.Toplevel):
         self.update_controls()
         if was_busy and not self.compile_busy and not self.working:
             if self.catalog_data is None and not self.cache_loading:
-                self.request_metadata('Читаю список установленных плат', self.service.catalog, self.loaded_catalog,
+                self.request_metadata('Читаю список установленных плат', self.project_catalog, self.loaded_catalog,
                                       kind='catalog')
             else:
                 self.load_visible_page()
+
+    def project_catalog(self, local=None):
+        data = self.service.local_catalog(*local) if local is not None else self.service.catalog()
+        if self.core_version == DEFAULT_ESP32_CORE_VERSION:
+            return data
+        config = data['config']
+        status = esp32_core_status(self.service.config, self.core_version, cli=self.service.cli)
+        data['boards'] = [b for b in data['boards'] if not b['fqbn'].startswith('esp32:esp32:')]
+        data['esp32_config'] = None
+        if status.get('available'):
+            selected = dict(config, directories=dict(config['directories'], data=status['data_root']))
+            data['esp32_config'] = selected
+            data['boards'].extend(b for b in self.service.boards(selected) if b['fqbn'].startswith('esp32:esp32:'))
+        return self.service._with_classic(data, refresh=False)
+
+    def board_configuration(self, fqbn):
+        if not self.catalog_data:
+            return None
+        if fqbn.startswith('esp32:esp32:') and 'esp32_config' in self.catalog_data:
+            return self.catalog_data['esp32_config']
+        return self.catalog_data.get('config')
+
+    def core_changed(self):
+        try:
+            version = load_project_core(self.app.project)
+        except (OSError, ValueError):
+            return
+        if version != self.core_version:
+            self.core_version = version
+            self.catalog_key = (self.service_key, version)
+            self.reload_catalog()
 
     def loaded_catalog(self, data):
         if self._classic_selection:
@@ -647,7 +688,7 @@ class BoardManager(tk.Toplevel):
             self.details_generation += 1
         self.catalog_data = data
         self.app._board_catalog_cache = data
-        self.app._board_catalog_key = self.service_key
+        self.app._board_catalog_key = self.catalog_key
         boards_changed = data['boards'] != self.boards
         self.boards = data['boards']
         self.classic_profiles = {str(p['id']): p for p in data.get('classic_profiles', [])}
@@ -823,7 +864,7 @@ class BoardManager(tk.Toplevel):
         for widget in self.form.winfo_children():
             widget.destroy()
         self.update_controls()
-        config = self.catalog_data.get('config') if self.catalog_data else None
+        config = self.board_configuration(base)
         generation = self.details_generation
         self.request_metadata('Читаю параметры платы', lambda: self.service.details(base, configuration=config),
                               lambda details, selected=base, gen=generation: self.accept_details(details, selected, gen),
@@ -929,7 +970,7 @@ class BoardManager(tk.Toplevel):
                 self.status.configure(text='Плата применена в текущем окне, но записать настройки не удалось.', fg=ERROR)
                 return
             self.status.configure(text='Плата и параметры сохранены для проекта ' + (self.app.project.name if self.app.project else '(нового)'), fg=ACCENT)
-        config = self.catalog_data.get('config') if self.catalog_data else None
+        config = self.board_configuration(fqbn)
         self.request_metadata('Проверяю параметры', lambda: self.service.details(fqbn, configuration=config), accepted,
                               key=('details', self.selected_board, self.details_generation), kind='details')
 
@@ -999,7 +1040,7 @@ class BoardManager(tk.Toplevel):
         self.cache_loading = False
         self.platforms = {}
         self.update_controls()
-        self.request_metadata('Обновляю список плат', self.service.catalog, self.loaded_catalog, kind='catalog')
+        self.request_metadata('Обновляю список плат', self.project_catalog, self.loaded_catalog, kind='catalog')
 
     def update_index(self):
         if self.mutations_blocked():

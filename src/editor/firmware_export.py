@@ -33,7 +33,7 @@ def create_staging(app_root):
     return root
 
 
-def publish_payload(payload, app_root, project, fqbn, timestamp, compile_seconds):
+def publish_payload(payload, app_root, project, fqbn, timestamp, compile_seconds, esp32_core_version=None):
     """Validate and atomically publish this build's complete output directory."""
     payload = Path(payload).absolute()
     _check_directory(payload)
@@ -61,6 +61,8 @@ def publish_payload(payload, app_root, project, fqbn, timestamp, compile_seconds
         records.append({'path': name, 'size': size, 'sha256': digest})
     metadata = {'fqbn': fqbn, 'source_project': str(Path(project).resolve()),
                 'timestamp': timestamp, 'build_seconds': compile_seconds, 'files': records}
+    if esp32_core_version is not None:
+        metadata['esp32_core_version'] = esp32_core_version
     (payload / 'flp2-export.json').write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 

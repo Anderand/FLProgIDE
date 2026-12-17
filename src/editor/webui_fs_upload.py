@@ -18,7 +18,17 @@ def generated_webui_sketch(sketch):
     if path.suffix.casefold() != '.ino' or not path.is_file():
         return None
     # A marker alone (including a mention in a comment) must never cause a write.
-    source = path.read_text(encoding='utf-8-sig')
+    # Ordinary sketches may use a legacy encoding. Only an opted-in UTF-8
+    # payload needs decoding for this feature.
+    raw = path.read_bytes()
+    if raw.startswith(b'\xef\xbb\xbf'):
+        raw = raw[3:]
+    if not re.search(rb'^/\*FLPROG_WEBUI_EMBEDDED_PAYLOAD_V1:[0-9a-f]{64}:[0-9]+\s*$', raw, re.M):
+        return None
+    try:
+        source = raw.decode('utf-8-sig')
+    except UnicodeError as exc:
+        raise ValueError('Скетч WebUI LittleFS должен быть в UTF-8.') from exc
     if not re.search(r'^/\*FLPROG_WEBUI_EMBEDDED_PAYLOAD_V1:[0-9a-f]{64}:[0-9]+\s*$', source, re.M):
         return None
     # Strip comments and literals before looking for an actual preprocessor directive.
@@ -33,6 +43,19 @@ def is_c3_usb(fqbn, target):
     base = fqbn.split(':', 3)
     return (len(base) >= 3 and base[:2] == ['esp32', 'esp32']
             and base[2].casefold() in ('esp32c3', 'esp32c3_eis') and target.get('protocol') == 'serial')
+
+
+def compiled_partition_table(artifacts):
+    """Select the actual table from this build, never an installed default."""
+    tables = [path for path in Path(artifacts).iterdir() if path.is_file()
+              and (path.name.casefold() == 'partitions.bin'
+                   or path.name.casefold().endswith('.partitions.bin'))]
+    if len(tables) != 1:
+        raise ValueError('Ожидалась одна бинарная таблица разделов ESP32.')
+    if tables[0].stat().st_size > 0x1000:
+        raise ValueError('Таблица разделов ESP32 превышает размер сектора.')
+    parse_partition_table(tables[0].read_bytes())
+    return tables[0]
 
 
 def tool_paths(cli, config, fqbn):
@@ -86,18 +109,18 @@ def validate_image(output, partitions, artifacts):
     if (not image.is_file() or image.stat().st_size != manifest['size']
             or hashlib.sha256(image.read_bytes()).hexdigest() != manifest['sha256']):
         raise ValueError('Размер или SHA-256 образа LittleFS не совпадает.')
-    tables = list(artifacts.glob('*.partitions.bin'))
-    if len(tables) != 1:
-        raise ValueError('Ожидалась одна бинарная таблица разделов ESP32.')
-    actual = parse_partition_table(tables[0].read_bytes())
-    expected = _partition_csv(partitions)
+    table_path = compiled_partition_table(artifacts)
+    actual = parse_partition_table(table_path.read_bytes())
+    layout = Path(partitions)
+    expected = (parse_partition_table(layout.read_bytes()) if layout.suffix.casefold() == '.bin'
+                else _partition_csv(layout))
     if actual != expected:
-        raise ValueError('Бинарная таблица разделов не совпадает с partitions.csv.')
+        raise ValueError('Бинарная таблица разделов не совпадает с выбранной схемой.')
     matches = [p for p in actual if p['type'] == 1 and p['subtype'] in (0x82, 0x83)
                and p['label'] == 'spiffs' and p['offset'] == manifest['offset'] and p['size'] == manifest['size']]
     if len(matches) != 1 or matches[0]['offset'] < 0x9000:
         raise ValueError('Образ LittleFS не соответствует разделу файловой системы.')
-    table = tables[0].read_bytes()
+    table = table_path.read_bytes()
     for pos in range(0, len(table), 32):
         entry = table[pos:pos + 32]
         if entry[:2] != b'\xaa\x50':
@@ -112,14 +135,12 @@ def validate_image(output, partitions, artifacts):
 
 
 def prepare_webui_upload(fqbn, target, sketch, profile, artifacts, cli, config, run_step, emit):
-    if not is_c3_usb(fqbn, target):
-        return None
     source = generated_webui_sketch(sketch)
     if source is None:
         return None
-    partitions = profile['memory']['partitions'].get('csv')
-    if not partitions or not Path(partitions).is_file():
-        raise ValueError('Не найдена подтверждённая partitions.csv для LittleFS.')
+    if not is_c3_usb(fqbn, target):
+        raise ValueError('WebUI LittleFS можно загрузить только через USB на ESP32-C3. Прошивка отменена.')
+    partitions = compiled_partition_table(artifacts)
     runtime, script, tool = tool_paths(cli, config, fqbn)
     output = Path(artifacts) / 'webui-littlefs'
     emit('Подготовка образа WebUI LittleFS.\n')

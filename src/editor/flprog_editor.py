@@ -57,7 +57,7 @@ except ImportError:
     inspect_cache = clear_cache = prune_cache = None
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_TITLE = 'FLProg IDE 0.18.5'
+APP_TITLE = 'FLProg IDE 0.18.7'
 WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
@@ -70,6 +70,12 @@ def duration(seconds):
 
 def _local_message(language, russian, english):
     return russian if language == 'ru' else english
+
+
+def _cache_size_values(details):
+    caches = details.get('caches', {})
+    return {name: int((caches.get(name) or {}).get('bytes', 0) or 0)
+            for name in ('shared_inputs', 'compiler', 'exact_artifacts')}
 
 def contained(path, parent):
     try:
@@ -129,6 +135,48 @@ def acknowledged_board_fqbn(status, configured_fqbn, transfer):
 
 
 class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
+    def command_groups(self):
+        groups = super().command_groups()
+        if self._esp32_core_unlocked:
+            groups['Платы'].insert(1, ('Ядро Arduino ESP32…', '', self.show_esp32_core_dialog))
+        return groups
+
+    def _click_app_version(self, event=None):
+        """Reveal core selection after five consecutive quick clicks in this window."""
+        if self._esp32_core_unlocked:
+            return
+        now = time.monotonic()
+        if now - self._esp32_core_last_click > 0.5:
+            self._esp32_core_clicks = 0
+        self._esp32_core_last_click = now
+        self._esp32_core_clicks += 1
+        if self._esp32_core_clicks < 5:
+            return
+        self._esp32_core_unlocked = True
+        self.menu_bar.destroy()
+        self.make_menus()
+        self.menu_bar.pack_configure(before=self.toolbar)
+        self.update_menu_states()
+
+    def show_esp32_core_dialog(self):
+        if not self._esp32_core_unlocked:
+            return
+        if not self.ensure_idle():
+            return
+        if self.hardware_dialog and self.hardware_dialog.winfo_exists():
+            self.hardware_dialog.lift()
+            return
+        self.cancel_auto()
+        from esp32_core_dialog import show_core_dialog
+        show_core_dialog(self, self)
+
+    def core_changed(self):
+        # Board metadata depends on the project's selected core.
+        self._board_catalog_cache = None
+        self._board_catalog_key = None
+        self._board_details_cache = {}
+        self.set_status('Версия ядра ESP32 сохранена в проекте.')
+
     def __init__(self, config_path=CONFIG, startup=True, appearance_root=None):
         super().__init__()
         if os.name == 'nt':
@@ -163,6 +211,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self._window_layout_apply_attempts = 0
         install_tk_translation(self.language)
         self.app_title = APP_TITLE
+        self._esp32_core_unlocked = False
+        self._esp32_core_clicks = 0
+        self._esp32_core_last_click = float('-inf')
         default_config = self.config_path.resolve() == Path(CONFIG).resolve()
         profile_root = Path(appearance_root) if appearance_root else (self.work_root if default_config else self.config_path.parent)
         custom_snapshot = None if appearance_root or default_config else profile_root / 'appearance.json'
@@ -457,8 +508,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         foot = tk.Frame(side, bg=SURFACE, padx=10, pady=8)
         self.sidebar_footer = foot
         foot.pack(side="bottom", fill="x")
-        self.cli_heading = self.label(foot, "FLProg IDE", font=FONT_STRONG)
+        self.cli_heading = self.label(foot, APP_TITLE, font=FONT_STRONG)
         self.cli_heading.pack(anchor="w")
+        self.cli_heading.bind('<Button-1>', self._click_app_version)
         self.side_info = self.label(foot, "", justify="left", font=FONT_SMALL)
         self.side_info.configure(fg=MUTED)
         self.side_info.pack(anchor="w", pady=(5, 0))
@@ -983,6 +1035,24 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         if self.config_data.get("auto_build") and self.project and not getattr(self, '_unresolved_board_warning', None):
             self.auto_job = self.after(1000, self.start_build)
 
+    def legacy_board_service(self, fqbn):
+        """Validate a confirmation against the project's selected core."""
+        config = self.config_data['cli_config']
+        cli = self.config_data['arduino_cli']
+        if fqbn.startswith('esp32:esp32:'):
+            from project_core_settings import load_project_core
+            from esp32_core import esp32_core_config
+            version = load_project_core(getattr(self, 'project', None))
+            config = esp32_core_config(config, version, cli=cli, fqbn=fqbn)
+        return BoardService(cli, config, self.service.log_dir)
+
+    def legacy_identity_for_core(self, identity, fqbn):
+        """Keep approvals scoped to the core used for this explicit selection."""
+        if identity and fqbn.startswith('esp32:esp32:'):
+            from project_core_settings import load_project_core
+            return dict(identity, core_version=load_project_core(getattr(self, 'project', None)))
+        return identity
+
     def apply_board_profile(self, fqbn, name):
         apply_profile = getattr(super(), 'apply_board_profile', None)
         if not callable(apply_profile):
@@ -997,7 +1067,8 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 source_base = selected_base = None
             if source_base == selected_base:
                 try:
-                    service = BoardService(self.config_data['arduino_cli'], self.config_data['cli_config'], self.service.log_dir)
+                    identity = self.legacy_identity_for_core(identity, fqbn)
+                    service = self.legacy_board_service(fqbn)
                     valid = confirmed_legacy_fqbn(identity, {confirmation_key(identity): fqbn}, service)
                 except (OSError, ValueError, KeyError, CliError):
                     valid = None
@@ -1035,9 +1106,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
     def warn_board_defaults(self, warning):
         identity = self.__dict__.get('_pending_legacy_confirmation') or {}
         keys = ', '.join(identity.get('skipped_keys', []))
-        self._legacy_defaults_warning = ('Плата выбрана. Для устаревших параметров Classic '
-                                         'использованы значения установленного ядра' +
-                                         (': ' + keys if keys else '') + '.')
+        self._legacy_defaults_warning = str(warning)[:1000]
+        if keys and keys not in self._legacy_defaults_warning:
+            self._legacy_defaults_warning += ' Параметры Classic: ' + keys + '.'
         self.append_output('Предупреждение: ' + self._legacy_defaults_warning + '\n', 'muted')
         self.set_status('Сборка доступна. Перед прошивкой примените параметры платы.')
 
@@ -1052,7 +1123,8 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         fqbn = self.config_data['fqbn']
         identity = getattr(self, '_pending_legacy_confirmation', None)
         try:
-            service = BoardService(self.config_data['arduino_cli'], self.config_data['cli_config'], self.service.log_dir)
+            identity = self.legacy_identity_for_core(identity, fqbn)
+            service = self.legacy_board_service(fqbn)
             valid = identity and confirmed_legacy_fqbn(identity, {confirmation_key(identity): fqbn}, service)
         except (OSError, ValueError, KeyError, CliError):
             valid = None
@@ -1149,6 +1221,12 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 return
             self.after(100, lambda: self.start_build(kind))
             return
+        from project_core_settings import project_build_core
+        try:
+            esp32_core_version = project_build_core(self.project, self.config_data.get('fqbn'), firmware_package)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Настройки проекта', str(exc), parent=self)
+            return
         if not package_only and not self.save_all():
             return
         cli, config = Path(self.config_data["arduino_cli"]), Path(self.config_data["cli_config"])
@@ -1217,7 +1295,8 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                                           warnings=options.get('warnings'), verbose=options.get('verbose', False),
                                           cache_root=Path(self.config_data.get('build_dir') or self.work_root / 'build') / 'shared-inputs' if self.workspace_lease and self.workspace_lease.managed else None,
                                           upload=upload, memory_policy=memory_policy,
-                                          firmware_package=firmware_package)
+                                          firmware_package=firmware_package,
+                                          esp32_core_version=esp32_core_version)
         except ValueError as exc:
             accepted = False
             start_error = str(exc)
@@ -2103,9 +2182,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                     details = inspect_cache(self.work_root)
                     if not details.get('ok', True):
                         raise OSError('Не удалось прочитать размеры всех кэшей.')
-                    caches = details.get('caches', {})
-                    sizes = {name: int((caches.get(name) or {}).get('bytes', 0) or 0)
-                             for name in ('shared_inputs', 'compiler')}
+                    sizes = _cache_size_values(details)
                     cache_results.put(('ok', sizes))
                 except Exception:
                     cache_results.put(('error', None))
@@ -2123,10 +2200,13 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 cache_bytes[0] = sum(value.values())
                 profiles_size = self._format_cache_size(value.get('shared_inputs', 0))
                 compiler_size = self._format_cache_size(value.get('compiler', 0))
+                artifacts_size = self._format_cache_size(value.get('exact_artifacts', 0))
                 cache_size_var.set(translate_text('Общий размер кэшей: %s', self.language) %
                                    self._format_cache_size(cache_bytes[0]) +
-                                   translate_text(' (профили скетчей: %s; компилятор: %s)', self.language) %
-                                   (profiles_size, compiler_size))
+                                   _local_message(self.language,
+                                       ' (профили скетчей %s, компилятор %s, готовые сборки %s)',
+                                       ' (sketch profiles %s, compiler %s, built firmware %s)') %
+                                   (profiles_size, compiler_size, artifacts_size))
             else:
                 cache_bytes[0] = None
                 cache_size_var.set(translate_text('Размер: недоступен', self.language))
@@ -2185,9 +2265,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 return
             measured_size = (self._format_cache_size(cache_bytes[0]) if cache_bytes[0] is not None
                              else translate_text('неизвестного размера', self.language))
-            prompt = translate_text(
-                'Очистить кэш компилятора и сохранённый кэш скетчей размером %s?\nЭто сбросит ускорение следующих сборок.',
-                self.language) % measured_size
+            prompt = _local_message(self.language,
+                'Очистить кэши компилятора, ядер, скетчей и готовых сборок размером %s?\nЭто сбросит ускорение следующих сборок.',
+                'Clear the compiler, cached cores, sketch and built firmware caches (%s)?\nSubsequent builds will lose cached acceleration.') % measured_size
             if not messagebox.askyesno(translate_text('Очистить кэш сборки', self.language), prompt, parent=dialog):
                 return
             self._cache_clear_active = True
