@@ -12,7 +12,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 DEFAULTS_REVISION = 1
-THEMES = ('dark', 'night', 'light')
+THEMES = ('dark', 'night', 'light', 'white', 'black')
 UI_FONT_MIN = 9
 UI_FONT_MAX = 13
 _COLOR = re.compile(r'^#[0-9a-fA-F]{6}$')
@@ -25,6 +25,8 @@ _PALETTES = {
     'dark': {'bg':'#0b1d31','panel':'#10243a','surface':'#08172a','fg':'#d3dfef','muted':'#91a6c1','accent':'#397fd2','border':'#29425e','control':'#183454','hover':'#21466d','select':'#234569','disabled':'#6f85a0','error':'#dc8e9c','navy':'#031b40','nav_text':'#d9e6f5','nav_muted':'#97b2d3','cyan':'#58b4cf','success':'#79bfa7'},
     'night': {'bg':'#171b24','panel':'#202632','surface':'#121720','fg':'#d7dce5','muted':'#a1a9b8','accent':'#7188b5','border':'#394454','control':'#2a3443','hover':'#354154','select':'#3c4c66','disabled':'#788394','error':'#c98791','navy':'#171d2a','nav_text':'#d7dce5','nav_muted':'#a1adbf','cyan':'#82a9ba','success':'#83aa98'},
     'light': {'bg':'#e8edf3','panel':'#f0f3f7','surface':'#dfe6ee','fg':'#202b38','muted':'#596a7d','accent':'#356da8','border':'#c3ceda','control':'#e3eaf2','hover':'#d4e1ef','select':'#c3d9ef','disabled':'#718096','error':'#a53e50','navy':'#d5e1ef','nav_text':'#26384d','nav_muted':'#536b83','cyan':'#267e96','success':'#2f765c'},
+    'white': {'bg': '#ffffff', 'panel': '#ffffff', 'surface': '#ffffff', 'fg': '#000000', 'muted': '#444444', 'accent': '#767676', 'border': '#aaaaaa', 'control': '#ffffff', 'hover': '#eeeeee', 'select': '#dddddd', 'disabled': '#777777', 'error': '#990000', 'navy': '#ffffff', 'nav_text': '#000000', 'nav_muted': '#444444', 'cyan': '#333333', 'success': '#006633'},
+    'black': {'bg': '#000000', 'panel': '#000000', 'surface': '#000000', 'fg': '#ffffff', 'muted': '#bbbbbb', 'accent': '#767676', 'border': '#666666', 'control': '#111111', 'hover': '#222222', 'select': '#333333', 'disabled': '#888888', 'error': '#ff9999', 'navy': '#000000', 'nav_text': '#ffffff', 'nav_muted': '#bbbbbb', 'cyan': '#cccccc', 'success': '#99ddaa'},
 }
 _FONTS = {'ui_family': 'Arial', 'code_family': 'Consolas', 'ui_size': 10, 'code_size': 10}
 
@@ -108,15 +110,9 @@ def _defaults(path, fallback_palettes=None):
 def _builtin_defaults():
     """Last-resort validated profile defaults, independent of resource files."""
     return {
-        'dark': {'schema_version': SCHEMA_VERSION, 'defaults_revision': DEFAULTS_REVISION,
-                 'theme': 'dark', 'ui_font_size': 10, 'palette': copy.deepcopy(_PALETTES['dark']),
-                 'fonts': copy.deepcopy(_FONTS)},
-        'night': {'schema_version': SCHEMA_VERSION, 'defaults_revision': DEFAULTS_REVISION,
-                  'theme': 'night', 'ui_font_size': 10, 'palette': copy.deepcopy(_PALETTES['night']),
-                  'fonts': copy.deepcopy(_FONTS)},
-        'light': {'schema_version': SCHEMA_VERSION, 'defaults_revision': DEFAULTS_REVISION,
-                  'theme': 'light', 'ui_font_size': 10, 'palette': copy.deepcopy(_PALETTES['light']),
-                  'fonts': copy.deepcopy(_FONTS)},
+        **{theme: {'schema_version': SCHEMA_VERSION, 'defaults_revision': DEFAULTS_REVISION,
+                   'theme': theme, 'ui_font_size': 10, 'palette': copy.deepcopy(_PALETTES[theme]),
+                   'fonts': copy.deepcopy(_FONTS)} for theme in THEMES},
         '_default_theme': 'dark', '_default_size': 10,
     }
 

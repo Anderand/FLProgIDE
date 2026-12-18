@@ -13,6 +13,20 @@ from editor_theme import (SURFACE, SELECT, BORDER, NAVY, NAV_TEXT, NAV_MUTED, CY
                           DIALOG_PAD, SECTION_PAD, CONTROL_GAP, center_dialog,
                           dialog_header, dialog_footer, dialog_body)
 
+class _EditorMenu:
+    """Command entries shared by the menu bar and its transient popup."""
+    def __init__(self):
+        self.entries = []
+
+    def add_command(self, **entry):
+        self.entries.append(entry)
+
+    def entryconfigure(self, index, **options):
+        self.entries[index].update(options)
+
+    def entrycget(self, index, option):
+        return self.entries[index][option]
+
 
 class EditorFeatures:
     def doc_action(self, name, *args):
@@ -75,22 +89,36 @@ class EditorFeatures:
         }
 
     def make_menus(self):
+        self.close_editor_menu()
         bar = tk.Frame(self, bg=NAVY, padx=6, pady=0)
         self.menu_bar = bar
         bar.pack(fill='x')
         self._menus = []
+        self._menu_buttons = []
+        self._menu_models = {}
+        if not getattr(self, '_menu_keys_bound', False):
+            self.bind('<F10>', self.first_editor_menu, add='+')
+            self._menu_keys_bound = True
         for title, commands in self.command_groups().items():
-            button = tk.Menubutton(bar, text=title, bg=NAVY, fg=NAV_MUTED, activebackground=HOVER,
-                                   activeforeground=CYAN, bd=0, padx=7, pady=2, font=FONT_SMALL)
-            menu = tk.Menu(button, tearoff=False)
+            button = tk.Button(bar, text=title, bg=NAVY, fg=NAV_MUTED,
+                activebackground=HOVER, activeforeground=CYAN, bd=0,
+                padx=7, pady=2, font=FONT_SMALL, relief='flat', takefocus=True)
+            menu = _EditorMenu()
             for name, shortcut, command in commands:
-                index = menu.index('end')
-                index = 0 if index is None else index + 1
+                index = len(menu.entries)
                 menu.add_command(label=name, accelerator=shortcut, command=command,
-                                 state='normal' if self.command_available(command) else 'disabled')
+                    state='normal' if self.command_available(command) else 'disabled')
                 self._menus.append((menu, index, command))
-            button.configure(menu=menu)
             button.pack(side='left')
+            self._menu_buttons.append(button)
+            self._menu_models[button] = menu
+            button.bind('<ButtonPress-1>', lambda e, b=button: self.menu_button_press(b))
+            button.bind('<ButtonRelease-1>', lambda e: 'break')
+            button.bind('<Motion>', self.switch_open_menu)
+            for key in ('<space>', '<Return>', '<Down>', '<Up>'):
+                button.bind(key, lambda e, b=button: self.keyboard_open_menu(b))
+            button.bind('<Left>', lambda e, b=button: self.move_menu_button(b, -1))
+            button.bind('<Right>', lambda e, b=button: self.move_menu_button(b, 1))
         self.settings_menu_button = tk.Button(bar, text='Настройки', command=self.settings_dialog,
             bg=NAVY, fg=NAV_TEXT, activebackground=NAVY, activeforeground=CYAN,
             bd=0, padx=5, pady=0, height=0, highlightthickness=0, relief='flat',
@@ -98,12 +126,233 @@ class EditorFeatures:
         self.settings_menu_button.pack(side='right', padx=(2, 6), pady=0)
         tk.Label(bar, text='F1  клавиши', bg=NAVY, fg=NAV_MUTED, font=FONT_SMALL).pack(side='right', padx=6)
 
+    def menu_button_at(self, x, y):
+        for button in self.__dict__.get('_menu_buttons', ()):
+            try:
+                left, top = button.winfo_rootx(), button.winfo_rooty()
+                if (left <= x < left + button.winfo_width() and
+                        top <= y < top + button.winfo_height()):
+                    return button
+            except tk.TclError:
+                continue
+        return None
+
+    def first_editor_menu(self, _event=None):
+        if self._menu_buttons:
+            self.keyboard_open_menu(self._menu_buttons[0])
+        return 'break'
+
+    def move_menu_button(self, button, delta):
+        buttons = self._menu_buttons
+        if button in buttons:
+            target = buttons[(buttons.index(button) + delta) % len(buttons)]
+            target.focus_set()
+            if getattr(self, '_menu_popup', None):
+                self.keyboard_open_menu(target)
+        return 'break'
+
+    def menu_button_press(self, button):
+        if getattr(self, '_open_menu_button', None) is button:
+            self.close_editor_menu()
+        else:
+            self.open_editor_menu(button)
+        return 'break'
+
+    def keyboard_open_menu(self, button):
+        self.open_editor_menu(button, keyboard=True)
+        return 'break'
+
+    def switch_open_menu(self, event):
+        current = getattr(self, '_open_menu_button', None)
+        if current is not None:
+            button = self.menu_button_at(event.x_root, event.y_root)
+            if button is not None and button is not current:
+                self.open_editor_menu(button)
+
+    def open_editor_menu(self, button, keyboard=False):
+        if getattr(self, '_menu_popup', None) is None:
+            try:
+                self._menu_previous_focus = self.focus_get()
+            except (tk.TclError, KeyError):
+                self._menu_previous_focus = None
+        self.close_editor_menu()
+        menu = self._menu_models[button]
+        popup = tk.Toplevel(self)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.transient(self)
+        popup.configure(bg=BORDER)
+        self._menu_popup = popup
+        self._open_menu_button = button
+        self._menu_active = None
+        self._menu_pressed_entry = None
+        self._menu_rows = []
+        button.configure(bg=HOVER, fg=CYAN)
+        for index, entry in enumerate(menu.entries):
+            row = tk.Frame(popup, bg=NAVY)
+            row.pack(fill='x', padx=1, pady=0)
+            label = tk.Label(row, text=entry['label'], bg=NAVY,
+                fg=NAV_TEXT if entry['state'] == 'normal' else NAV_MUTED,
+                font=FONT_SMALL, anchor='w', padx=10, pady=4)
+            label.pack(side='left', fill='x', expand=True)
+            shortcut = tk.Label(row, text=entry['accelerator'], bg=NAVY,
+                fg=NAV_MUTED, font=FONT_SMALL, anchor='e', padx=10)
+            shortcut.pack(side='right')
+            self._menu_rows.append((row, label, shortcut))
+        popup.update_idletasks()
+        x = button.winfo_rootx()
+        y = button.winfo_rooty() + button.winfo_height()
+        x = min(x, max(0, popup.winfo_screenwidth() - popup.winfo_reqwidth()))
+        y = min(y, max(0, popup.winfo_screenheight() - popup.winfo_reqheight()))
+        popup.geometry('+%d+%d' % (x, y))
+        popup.deiconify()
+        popup.lift()
+        popup.bind('<Motion>', self.editor_menu_motion)
+        popup.bind('<ButtonPress-1>', self.editor_menu_click)
+        popup.bind('<ButtonRelease-1>', self.editor_menu_release)
+        popup.bind('<Escape>', lambda e: self.close_editor_menu() or 'break')
+        popup.bind('<Up>', lambda e: self.move_menu_entry(-1))
+        popup.bind('<Down>', lambda e: self.move_menu_entry(1))
+        popup.bind('<Left>', lambda e: self.move_menu_button(button, -1))
+        popup.bind('<Right>', lambda e: self.move_menu_button(button, 1))
+        popup.bind('<Return>', lambda e: self.invoke_menu_entry() or 'break')
+        popup.bind('<space>', lambda e: self.invoke_menu_entry() or 'break')
+        popup.bind('<FocusOut>', lambda e: self.after_idle(self.check_menu_focus, popup))
+        popup.update_idletasks()
+        if popup.winfo_viewable():
+            popup.grab_set()
+            popup.focus_set()
+        else:
+            self.after_idle(self.activate_editor_menu, popup)
+        if keyboard:
+            self.move_menu_entry(1)
+
+    def activate_editor_menu(self, popup):
+        if getattr(self, '_menu_popup', None) is not popup:
+            return
+        try:
+            if popup.winfo_viewable():
+                popup.grab_set()
+                popup.focus_set()
+            else:
+                self.close_editor_menu(restore_focus=False)
+        except tk.TclError:
+            self.close_editor_menu(restore_focus=False)
+
+    def check_menu_focus(self, popup):
+        if getattr(self, '_menu_popup', None) is not popup:
+            return
+        try:
+            focus = self.focus_get()
+            if focus is None or focus.winfo_toplevel() is not popup:
+                self.close_editor_menu(restore_focus=False)
+        except (tk.TclError, KeyError):
+            self.close_editor_menu(restore_focus=False)
+
+    def editor_menu_motion(self, event):
+        button = self.menu_button_at(event.x_root, event.y_root)
+        if button is not None and button is not self._open_menu_button:
+            self.open_editor_menu(button)
+            return
+        index = self.menu_entry_at(event.x_root, event.y_root)
+        self.highlight_menu_entry(index)
+
+    def menu_entry_at(self, x, y):
+        for index, (row, _label, _shortcut) in enumerate(self._menu_rows):
+            left, top = row.winfo_rootx(), row.winfo_rooty()
+            if left <= x < left + row.winfo_width() and top <= y < top + row.winfo_height():
+                return index
+        return None
+
+    def highlight_menu_entry(self, index):
+        menu = self._menu_models[self._open_menu_button]
+        if index is not None and menu.entries[index]['state'] != 'normal':
+            index = None
+        self._menu_active = index
+        for i, widgets in enumerate(self._menu_rows):
+            for widget in widgets:
+                widget.configure(bg=HOVER if i == index else NAVY)
+
+    def move_menu_entry(self, delta):
+        menu = self._menu_models[self._open_menu_button]
+        available = [i for i, entry in enumerate(menu.entries) if entry['state'] == 'normal']
+        if available:
+            current = getattr(self, '_menu_active', None)
+            if current in available:
+                index = available[(available.index(current) + delta) % len(available)]
+            else:
+                index = available[0 if delta > 0 else -1]
+            self.highlight_menu_entry(index)
+        return 'break'
+
+    def editor_menu_click(self, event):
+        button = self.menu_button_at(event.x_root, event.y_root)
+        if button is not None:
+            self.menu_button_press(button)
+            return 'break'
+        index = self.menu_entry_at(event.x_root, event.y_root)
+        if index is None:
+            self.close_editor_menu()
+        else:
+            self.highlight_menu_entry(index)
+            self._menu_pressed_entry = index
+        return 'break'
+
+    def editor_menu_release(self, event):
+        index = self.menu_entry_at(event.x_root, event.y_root)
+        pressed, self._menu_pressed_entry = self._menu_pressed_entry, None
+        if pressed is not None and index == pressed:
+            self.highlight_menu_entry(index)
+            self.invoke_menu_entry()
+        return 'break'
+
+    def invoke_menu_entry(self):
+        index = getattr(self, '_menu_active', None)
+        if index is None:
+            return
+        entry = self._menu_models[self._open_menu_button].entries[index]
+        if entry['state'] != 'normal':
+            return
+        command = entry['command']
+        self.close_editor_menu()
+        self.after_idle(command)
+
+    def close_editor_menu(self, restore_focus=True):
+        popup = getattr(self, '_menu_popup', None)
+        button = getattr(self, '_open_menu_button', None)
+        self._menu_popup = None
+        self._open_menu_button = None
+        if restore_focus and button is not None:
+            try:
+                previous = getattr(self, '_menu_previous_focus', None)
+                target = previous if previous is not None and previous.winfo_exists() else button
+                target.focus_set()
+            except tk.TclError:
+                pass
+        if popup is not None:
+            try:
+                popup.grab_release()
+                popup.destroy()
+            except tk.TclError:
+                pass
+        if button is not None:
+            try:
+                button.configure(bg=NAVY, fg=NAV_MUTED)
+            except tk.TclError:
+                pass
+
     def update_menu_states(self):
         for menu, index, command in self.__dict__.get('_menus', []):
             try:
                 menu.entryconfigure(index, state='normal' if self.command_available(command) else 'disabled')
             except tk.TclError:
                 continue
+        button = getattr(self, '_open_menu_button', None)
+        if button is not None and getattr(self, '_menu_popup', None) is not None:
+            for entry, (_row, label, shortcut) in zip(self._menu_models[button].entries, self._menu_rows):
+                label.configure(fg=NAV_TEXT if entry['state'] == 'normal' else NAV_MUTED)
+                shortcut.configure(fg=NAV_MUTED)
+            self.highlight_menu_entry(self._menu_active)
         settings_button = self.__dict__.get('settings_menu_button')
         if settings_button:
             settings_button.configure(state='disabled' if self.busy else 'normal')

@@ -57,7 +57,7 @@ except ImportError:
     inspect_cache = clear_cache = prune_cache = None
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_TITLE = 'FLProg IDE 0.18.7'
+APP_TITLE = 'FLProg IDE 0.18.9'
 WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
@@ -2326,7 +2326,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         ttk.Combobox(appearance_page, textvariable=interface_language, values=list(language_labels.values()),
                      state='readonly', width=24).grid(row=1, column=1, sticky='w', padx=12)
         self.label(appearance_page, 'Цветовая схема', font=FONT_SMALL, fg=MUTED).grid(row=2, column=0, sticky='w', pady=6)
-        theme_names = {'dark': 'Тёмная', 'night': 'Ночная', 'light': 'Светлая'}
+        theme_names = {'dark': 'Тёмная', 'night': 'Ночная', 'light': 'Светлая', 'white': 'Белая', 'black': 'Чёрная'}
         theme_labels = {code: translate_text(theme_names.get(code, code), self.language)
                         for code in THEMES}
         theme_codes = {label: code for code, label in theme_labels.items()}

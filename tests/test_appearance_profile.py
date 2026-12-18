@@ -60,6 +60,22 @@ class AppearanceProfileDefaultsTests(unittest.TestCase):
                 }
                 self.assertEqual(appearance_profile._validated_payload(payload)['theme'], theme)
 
+    def test_white_and_black_round_trip_with_older_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            common = root / 'common.json'
+            self._write_defaults(common, {name: dict(appearance_profile._PALETTES[name])
+                                         for name in ('dark', 'night', 'light')})
+            profile = appearance_profile.AppearanceProfile.initialize(root / 'app', common_defaults_path=common)
+            for theme, background, foreground in (('white', '#ffffff', '#000000'),
+                                                   ('black', '#000000', '#ffffff')):
+                with self.subTest(theme=theme):
+                    profile.save(theme=theme)
+                    restored = appearance_profile.AppearanceProfile.initialize(root / 'app', common_defaults_path=common)
+                    self.assertEqual(restored.theme, theme)
+                    self.assertEqual(restored.palette['bg'], background)
+                    self.assertEqual(restored.palette['fg'], foreground)
+
     def test_light_is_available_in_shipped_defaults(self):
         defaults = appearance_profile._defaults(appearance_profile._module_defaults_path())
         self.assertEqual(defaults['light']['theme'], 'light')

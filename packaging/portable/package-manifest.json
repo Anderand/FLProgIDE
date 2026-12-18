@@ -1,6 +1,6 @@
 {
   "name": "FLProg IDE",
-  "version": "0.18.7",
+  "version": "0.18.9",
   "cache_maintenance": {
     "automatic": "Prune build/shared-inputs profiles older than 30 days or above the configured limit. Keep at least the newest 3 and skip locked profiles. Remove abandoned upload/export staging folders after 7 days.",
     "profile_cache_limit_mib": {"default": 1024, "min": 64, "max": 65536},

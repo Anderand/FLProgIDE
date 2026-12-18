@@ -30,6 +30,20 @@
       "hover": "#d4e1ef", "select": "#c3d9ef", "disabled": "#718096", "error": "#a53e50",
       "navy": "#d5e1ef", "nav_text": "#26384d", "nav_muted": "#536b83", "cyan": "#267e96",
       "success": "#2f765c"
+    },
+    "white": {
+      "bg": "#ffffff", "panel": "#ffffff", "surface": "#ffffff", "fg": "#000000",
+      "muted": "#444444", "accent": "#767676", "border": "#aaaaaa", "control": "#ffffff",
+      "hover": "#eeeeee", "select": "#dddddd", "disabled": "#777777", "error": "#990000",
+      "navy": "#ffffff", "nav_text": "#000000", "nav_muted": "#444444", "cyan": "#333333",
+      "success": "#006633"
+    },
+    "black": {
+      "bg": "#000000", "panel": "#000000", "surface": "#000000", "fg": "#ffffff",
+      "muted": "#bbbbbb", "accent": "#767676", "border": "#666666", "control": "#111111",
+      "hover": "#222222", "select": "#333333", "disabled": "#888888", "error": "#ff9999",
+      "navy": "#000000", "nav_text": "#ffffff", "nav_muted": "#bbbbbb", "cyan": "#cccccc",
+      "success": "#99ddaa"
     }
   }
 }
