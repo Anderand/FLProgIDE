@@ -1,4 +1,4 @@
-FLProg IDE 0.18.11 · быстрый запуск
+FLProg IDE 0.18.12 · быстрый запуск
 
 Запустите FLP2-Editor.bat или передайте скетч из FLProg через start.bat.
 Файлы программы должны находиться в <FLProg>\bin\FLProgIDE.

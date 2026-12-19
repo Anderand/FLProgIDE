@@ -89,14 +89,14 @@ class PortableBuildTests(unittest.TestCase):
             for line in manifest.splitlines():
                 self.assertRegex(line, r'^[0-9A-F]{64}  [^\\]+$')
                 digest, name = line.split('  ', 1)
-                self.assertFalse(name.startswith(('runtime/', 'tools/', 'security/')))
                 self.assertEqual(hashlib.sha256(archive.read('FLProgIDE/' + name)).hexdigest().upper(), digest)
             checksummed = set(line.split('  ', 1)[1] for line in manifest.splitlines())
             self.assertEqual(checksummed, {name[len('FLProgIDE/'):] for name in names
                                            if name.startswith('FLProgIDE/') and
-                                           not name.startswith(('FLProgIDE/runtime/', 'FLProgIDE/tools/',
-                                                                'FLProgIDE/security/')) and
                                            name != 'FLProgIDE/SHA256SUMS.txt'})
+            self.assertEqual(len(manifest.splitlines()), len(checksummed))
+            self.assertEqual([line.split('  ', 1)[1] for line in manifest.splitlines()],
+                             sorted(checksummed, key=lambda name: (name.casefold(), name)))
 
     def test_build_is_deterministic_and_never_overwrites_existing_output(self):
         first = self.build('first.zip')

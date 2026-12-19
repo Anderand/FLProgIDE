@@ -251,14 +251,17 @@ def build_portable(base_path, output_path, root=ROOT):
     entries = _source_files(root)
     base_archive, base_entries = _base_files(base_path, expected_hash)
     try:
-        checksum_names = set(entries)
+        folded_entries = {name.casefold() for name in entries}
+        if len(folded_entries) != len(entries):
+            raise PackageError('source contains case-colliding package paths')
         for target, entry in base_entries.items():
             folded = target.casefold()
-            if any(existing.casefold() == folded for existing in entries):
+            if folded in folded_entries:
                 raise PackageError('source and base contain the same package path: %s' % target)
             if _private_reason(target):
                 raise PackageError('unexpected private document in package: %s' % target)
             entries[target] = entry
+            folded_entries.add(folded)
         if not entries:
             raise PackageError('package contains no files')
         _validate_checksum_member_names(entries)
@@ -272,9 +275,8 @@ def build_portable(base_path, output_path, root=ROOT):
                 with zipfile.ZipFile(output_file, 'w', allowZip64=True, compresslevel=6) as output_zip:
                     for target in names:
                         digest = _copy_entry(output_zip, target, entries[target])
-                        if target in checksum_names:
-                            relative = target[len('FLProgIDE/'):]
-                            checksums.append('%s  %s\n' % (digest, relative))
+                        relative = target[len('FLProgIDE/'):]
+                        checksums.append('%s  %s\n' % (digest, relative))
                     manifest_bytes = ''.join(checksums).encode('utf-8')
                     output_zip.writestr(_zip_info('FLProgIDE/SHA256SUMS.txt'), manifest_bytes)
                 output_file.flush()
