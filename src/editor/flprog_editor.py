@@ -57,7 +57,7 @@ except ImportError:
     inspect_cache = clear_cache = prune_cache = None
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_TITLE = 'FLProg IDE 0.18.9'
+APP_TITLE = 'FLProg IDE 0.18.11'
 WINDOWS_APP_ID = 'FLProg.FLProgIDE'
 CONFIG = user_settings_path(ROOT)
 BOARDS = {"ESP32S · FLProg": "esp32:esp32:esp32s_dev_eis", "ESP32 Dev Module": "esp32:esp32:esp32",
@@ -242,6 +242,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self._close_after_background = False
         self.started = self.pending_action = self.auto_job = None
         self.memory = {}
+        self.diagnostic_counts = {'error': 0, 'warning': 0}
         self.events = queue.Queue()
         self.service = BuildService(self.events, Path(self.config_data.get('logs_dir') or self.work_root / 'logs') / 'studio')
         self._cache_prune_job = self.after(1200, self._start_cache_prune)
@@ -563,7 +564,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.memory_label.pack(side="left", padx=20)
         self.timer_label = self.label(build_header, "Время  —", font=FONT_STRONG)
         self.timer_label.pack(side="right")
-        self.progress = ttk.Progressbar(output_area, mode="indeterminate")
+        self.progress = ttk.Progressbar(output_area, mode="determinate", maximum=100)
         self.progress.pack(fill="x")
         self.output_tabs = ttk.Notebook(output_area, style="Compact.TNotebook")
         self.output_tabs.pack(fill="both", expand=True)
@@ -577,15 +578,16 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         scroll.pack(side="right", fill="y")
         self.output.pack(fill="both", expand=True)
         self.output.configure(yscrollcommand=scroll.set)
+        self.output.bind('<Button-1>', self.open_output_diagnostic, add='+')
         for tag, color in (("accent", ACCENT), ("error", ERROR), ("muted", MUTED)):
             self.output.tag_configure(tag, foreground=color)
         self.issues = self.make_tree(issues_frame, columns=("place", "message"), show="headings")
         self.issues._translate_tree_value_column = 1
         self.issues.heading("place", text="Файл : строка")
-        self.issues.heading("message", text="Сообщение — двойной щелчок откроет строку")
+        self.issues.heading("message", text="Сообщение — щелчок откроет строку")
         self.issues.column("place", width=200, stretch=False)
         self.issues.column("message", width=650)
-        self.issues.bind("<Double-1>", self.open_diagnostic)
+        self.issues.bind("<Button-1>", self.open_diagnostic, add='+')
         self.issues.bind("<Return>", self.open_diagnostic)
         self.history_tree = self.make_tree(history_frame, columns=("when", "project", "kind", "duration", "result"), show="headings")
         for col, title, width in (("when", "Начало", 150), ("project", "Проект", 230), ("kind", "Действие", 130),
@@ -1234,8 +1236,10 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             messagebox.showerror("Сборка", "Проверьте путь к инструменту сборки FLProg IDE и файлу конфигурации в настройках.", parent=self)
             return
         self.busy, self.started, self.build_kind = True, time.perf_counter(), kind
+        self.timer_label.configure(text='Время  ' + duration(0))
         self._cancelled = False
         self.memory = {}
+        self.diagnostic_counts = {'error': 0, 'warning': 0}
         self.memory_label.configure(text="")
         self.issues.delete(*self.issues.get_children())
         self.diagnostics.clear()
@@ -1279,7 +1283,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         self.build_status.configure(text="●  " + action + "…", fg=ACCENT)
         self.set_status(action + " · " + operation_name)
         self.set_busy_controls(True)
-        self.progress.start(12)
+        self.progress.configure(value=0)
         options = self.config_data.get('project_build_options', {}).get(str(self.project.resolve()).casefold(), {}) if self.project else {}
         if memory_policy is None:
             memory_policy = self.config_data.get('firmware_memory_policies', {}).get(self.config_data['fqbn'], {})
@@ -1305,7 +1309,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 self.last_export = previous_export
             self.busy = False
             self.started = None
-            self.progress.stop()
+            self.progress.configure(value=0)
             self.set_busy_controls(False)
             self.build_status.configure(text='●  Операция не запущена', fg=ERROR)
             self.set_status(start_error or 'Текущая операция не завершена; команда не запущена')
@@ -1845,6 +1849,10 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
         else:
             output_batch.append((line, tag))
         if issue:
+            level = issue.get('level')
+            if level in ('fatal error', 'error', 'warning'):
+                key = 'error' if level == 'fatal error' else level
+                self.diagnostic_counts[key] += 1
             message = str(issue.get('message', ''))[:1200]
             item = self.issues.insert("", "end", values=(
                 Path(issue["path"]).name + ":" + str(issue["line"]),
@@ -1856,6 +1864,11 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                     self.diagnostics.pop(old_item, None)
                     self.issues.delete(old_item)
             self.output_tabs.tab(1, text="Проблемы · %d" % len(self.diagnostics))
+        else:
+            plain_level = re.match(r'^\s*(fatal error|error|warning|фатальная ошибка|ошибка|предупреждение):', line, re.I)
+            if plain_level:
+                level = plain_level.group(1).casefold()
+                self.diagnostic_counts['warning' if level in ('warning', 'предупреждение') else 'error'] += 1
         flash = re.search(r"(?:Sketch uses|Скетч использует).*?\((\d+)%\)", line, re.I)
         ram = re.search(r"(?:Global variables use|Глобальные переменные используют).*?\((\d+)%\)",
                         line, re.I)
@@ -1884,8 +1897,22 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 self.process_line(payload, output_batch)
             elif event == 'stage':
                 flush_output()
-                self.build_status.configure(text='●  ' + payload, fg=ACCENT)
-                self.set_status(payload)
+                label = payload.get('label', '') if isinstance(payload, dict) else payload
+                label = translate_text(label, self.language)
+                if isinstance(payload, dict) and isinstance(payload.get('progress'), (int, float)):
+                    self.progress.configure(value=max(0, min(100, payload['progress'])))
+                self.build_status.configure(text='●  ' + label, fg=ACCENT)
+                self.set_status(label)
+            elif event == 'build_progress':
+                self.current_build_stage = payload
+                if isinstance(payload, dict):
+                    progress = payload.get('progress')
+                    if isinstance(progress, (int, float)):
+                        self.progress.configure(value=max(0, min(100, progress)))
+                    if payload.get('label'):
+                        label = translate_text(payload['label'], self.language)
+                        self.build_status.configure(text='●  ' + label, fg=ACCENT)
+                        self.set_status(label)
             elif event == 'cancellable':
                 flush_output()
                 if self.busy and hasattr(self, 'cancel_btn'):
@@ -1912,9 +1939,9 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
 
     def finish_build(self, result):
         self.busy = False
+        self.started = None
         self._cancelled = bool(result.get('cancelled'))
-        self.progress.stop()
-        self.progress.configure(value=0)
+        self.progress.configure(value=100 if result.get('code') == 0 and not result.get('cancelled') else self.progress['value'])
         self.set_busy_controls(False)
         cancelled = bool(result.get('cancelled'))
         success = result["code"] == 0 and not cancelled
@@ -1964,6 +1991,7 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
                 label = 'Результат UF2 устарел; повторите сборку для текущего проекта и платы'
         self.build_status.configure(text="●  " + label, fg=ACCENT if success else MUTED if cancelled else ERROR)
         self.timer_label.configure(text="Время  " + duration(result["seconds"]))
+        self.append_build_summary(result, label)
         self.set_status("%s · %.2f с" % (label, result["seconds"]))
         self.add_history(result)
         if not cancelled:
@@ -2023,8 +2051,28 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             self.open_doc(Path(result["log"]), readonly=True)
 
     def open_diagnostic(self, _event=None):
-        selection = self.issues.selection()
-        issue = self.diagnostics.get(selection[0]) if selection else None
+        if _event is not None and getattr(_event, 'num', None) == 1:
+            item = self.issues.identify_row(_event.y)
+        else:
+            selection = self.issues.selection()
+            item = selection[0] if selection else None
+        issue = self.diagnostics.get(item)
+        if issue:
+            if _event is not None and getattr(_event, 'num', None) == 1:
+                self.issues.selection_set(item)
+                self.issues.focus(item)
+            self._open_issue(issue)
+            return 'break'
+
+    def open_output_diagnostic(self, event):
+        index = self.output.index('@%d,%d' % (event.x, event.y))
+        line = self.output.get(index + ' linestart', index + ' lineend')
+        issue = diagnostic(line)
+        if issue:
+            self._open_issue(issue)
+            return 'break'
+
+    def _open_issue(self, issue):
         if not issue:
             return
         path = Path(issue["path"])
@@ -2035,7 +2083,41 @@ class Studio(UploadFeatures, HardwareFeatures, EditorFeatures, tk.Tk):
             return
         doc = self.open_doc(path)
         if doc:
-            doc.navigate("%d.%d" % (issue["line"], issue["column"]-1))
+            doc.navigate("%d.%d" % (max(1, issue["line"]), max(0, issue["column"]-1)))
+
+    def append_build_summary(self, result, label):
+        """Show actual stage timings and the actionable failure reason at the end of output."""
+        lines = ['\n%s · %s\n' % (translate_text(label, self.language), duration(result.get('total_seconds', result.get('seconds', 0)) or 0))]
+        counts = self.diagnostic_counts
+        lines.append('%s: %d  ·  %s: %d\n' % (translate_text('Ошибки', self.language), counts['error'],
+                     translate_text('Предупреждения', self.language), counts['warning']))
+        if self.memory:
+            lines.append('  ·  '.join('%s: %s%%' % (name, self.memory[name])
+                                      for name in ('Flash', 'RAM') if name in self.memory) + '\n')
+        elif result.get('exact_build_cache_hit'):
+            lines.append(translate_text('Показатели Flash и RAM недоступны', self.language) + '\n')
+        if self.memory and result.get('exact_build_cache_hit'):
+            for name in ('Flash', 'RAM'):
+                if name not in self.memory:
+                    lines.append(translate_text('Показатель %s недоступен', self.language) % name + '\n')
+        for key, title in (('compile', 'Компиляция'), ('upload', 'Прошивка'),
+                           ('validation', 'Проверка результата'), ('export', 'Экспорт')):
+            if key == 'compile' and result.get('exact_build_cache_hit'):
+                lines.append(translate_text('Компиляция · из кэша', self.language) + '\n')
+                continue
+            seconds = result.get(key + '_seconds') if key in ('compile', 'upload') else None
+            if seconds is None:
+                seconds = (result.get('stage_seconds') or {}).get(key)
+            if isinstance(seconds, (int, float)):
+                lines.append('%s  ·  %.2f с\n' % (translate_text(title, self.language), seconds))
+        upload_status = (result.get('stage_status') or {}).get('upload')
+        if result.get('kind') == 'upload' and upload_status in ('skipped', 'not_started'):
+            lines.append(translate_text('Прошивка не выполнялась', self.language) + '\n')
+        if result.get('failure_reason') and not result.get('cancelled'):
+            lines.append('%s: %s\n' % (translate_text('Причина', self.language), result['failure_reason']))
+        if result.get('log'):
+            lines.append('%s: %s\n' % (translate_text('Полный журнал', self.language), result['log']))
+        self.append_output(''.join(lines), 'error' if result.get('code') and not result.get('cancelled') else 'accent')
 
     def _report_cache_clear_result(self, result, dialog):
         bytes_removed = int(result.get('bytes_removed', 0)) if isinstance(result, dict) else 0

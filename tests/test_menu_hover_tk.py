@@ -1,4 +1,5 @@
 """Exercise the editor menu through Tk events and visible popup windows."""
+import gc
 import sys
 import tkinter as tk
 import unittest
@@ -26,12 +27,24 @@ class MenuWindow(tk.Tk, EditorFeatures):
 
 
 class MenuHoverTests(unittest.TestCase):
+    @staticmethod
+    def dispose_window(app):
+        # Tk callbacks must not outlive the interpreter that registered them.
+        for job in app.tk.splitlist(app.tk.call('after', 'info')):
+            app.after_cancel(job)
+        app.destroy()
+
     def make_window(self):
+        # Collect destroyed Tk widget cycles on the Tk thread before creating
+        # another interpreter. Worker threads in other tests may otherwise
+        # trigger collection of those interpreters.
+        gc.collect()
         try:
             app = MenuWindow()
         except tk.TclError as exc:
             self.skipTest('Tk display unavailable: %s' % exc)
-        self.addCleanup(app.destroy)
+        self.addCleanup(gc.collect)
+        self.addCleanup(self.dispose_window, app)
         app.calls = []
         app.make_menus()
         app.update()

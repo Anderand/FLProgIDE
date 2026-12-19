@@ -87,15 +87,17 @@ class ExactBuildIntegrationTests(unittest.TestCase):
             class Cache:
                 def __init__(self, root, key):
                     self.key = key
+                    self.size_report = None
 
                 def restore(self, destination):
                     if self.key not in stored:
                         return False
-                    (destination / 'flp2_sketch.ino.bin').write_bytes(stored[self.key])
+                    payload, self.size_report = stored[self.key]
+                    (destination / 'flp2_sketch.ino.bin').write_bytes(payload)
                     return True
 
-                def store(self, source):
-                    stored[self.key] = (source / 'flp2_sketch.ino.bin').read_bytes()
+                def store(self, source, size_report=None):
+                    stored[self.key] = ((source / 'flp2_sketch.ino.bin').read_bytes(), size_report)
                     return True
 
             def spawn(args, **kwargs):
@@ -127,6 +129,7 @@ class ExactBuildIntegrationTests(unittest.TestCase):
                 result = run()
                 self.assertEqual(result['code'], 0)
                 self.assertTrue(result['exact_build_cache_hit'])
+                self.assertFalse(result['size_report_available'])
                 self.assertEqual(result['compile_attempts'], 0)
                 self.assertEqual(len(calls), 2)
                 self.assertTrue(all(call[1] == 'compile' for call in calls))

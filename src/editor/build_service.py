@@ -25,7 +25,8 @@ from local_libraries import compile_library_arguments, remap_project_library_arg
 from build_jobs import plan_jobs, format_jobs, is_host_oom
 from esp32_core import normalize_esp32_core_version, esp32_core_config, esp32_core_status
 from core_cache_config import prepare_core_cache_config
-from exact_build_cache import ExactBuildCache, build_input_key
+from exact_build_cache import (ExactBuildCache, build_input_key, size_report_line, _size_report,
+                               recover_esp32_size_report)
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DIAGNOSTIC = re.compile(r"^(.+?):(\d+)(?::(\d+))?:\s*(fatal error|error|warning|note):\s*(.*)$")
@@ -38,6 +39,55 @@ NETWORK_AMBIGUOUS_TYPE = re.compile(r"\bFLProgNetworkInterface\b")
 NETWORK_OTA_TOKEN = re.compile(r"\b(?:FLProgOTA|FLProgNetworkOta(?:Wiznet|Stm32Wiznet)?|FLProgOtaUniversalBlock|ArduinoOTA)\b")
 NETWORK_EXTRA_FLAGS_PROPERTY = re.compile(r"(?:^|\.)compiler\.cpp\.extra_flags\s*=(.*)$")
 MAX_OTA_PASSWORD_BYTES = 4096
+
+BUILD_STAGES = {
+    'preparation': 'Подготовка сборки',
+    'cache_wait': 'Ожидание кэша сборки',
+    'synchronization': 'Синхронизация проекта',
+    'source_diagnostics': 'Проверка исходника',
+    'compile': 'Компиляция',
+    'validation': 'Проверка результата сборки',
+    'upload': 'Загрузка прошивки',
+    'export': 'Экспорт прошивки',
+}
+
+
+class BuildProgress:
+    """Report completed work without estimating compiler or uploader duration."""
+
+    def __init__(self, events, planned):
+        self.events = events
+        self.planned = set(planned)
+        self.status = {stage: ('not_started' if stage in self.planned else 'skipped')
+                       for stage in BUILD_STAGES}
+        self.seconds = {}
+        self.active = None
+        self.started = None
+
+    def _emit(self, stage, status, seconds):
+        completed = sum(self.status[key] == 'success' for key in self.planned)
+        progress = int(100 * completed / max(1, len(self.planned)))
+        self.events.put(('build_progress', {'stage': stage, 'status': status,
+                         'seconds': seconds, 'progress': progress, 'label': BUILD_STAGES[stage]}))
+
+    def begin(self, stage):
+        if self.active is not None:
+            raise RuntimeError('Previous build stage is still active: %s' % self.active)
+        self.active = stage
+        self.started = time.perf_counter()
+        self.status[stage] = 'running'
+        self._emit(stage, 'running', 0.0)
+
+    def finish(self, status='success'):
+        if self.active is None:
+            return
+        stage = self.active
+        seconds = round(time.perf_counter() - self.started, 3)
+        self.seconds[stage] = seconds
+        self.status[stage] = status
+        self.active = None
+        self.started = None
+        self._emit(stage, status, seconds)
 
 
 def _optional_build_input_key(command, sketch, emit):
@@ -474,7 +524,21 @@ class BuildService:
                   "time": stamp, "seconds": 0.0, "log": "", "cancelled": False,
                   "failed_stage": "Подготовка", "failure_reason": "", "compiler_exit_code": None,
                   "compiler_errors": [], "source_diagnostics": {"stage": "Диагностика исходника",
-                  "status": "не выполнялась"}, "stage_seconds": {}}
+                  "status": "не выполнялась"}, "stage_seconds": {}, "compile_seconds": None,
+                  "upload_seconds": None}
+        planned = {'preparation'}
+        if cache_root and firmware_package is None:
+            planned.update(('cache_wait', 'synchronization'))
+        if firmware_package is None:
+            planned.update(('source_diagnostics', 'compile'))
+        if target or kind in ('export', 'uf2'):
+            planned.add('validation')
+        if target:
+            planned.add('upload')
+        if kind in ('export', 'uf2'):
+            planned.add('export')
+        progress = BuildProgress(self.events, planned)
+        progress.begin('preparation')
         if target:
             result['upload'] = public_target(target)
         result['fqbn'] = command[command.index('--fqbn') + 1]
@@ -557,9 +621,11 @@ class BuildService:
                 for note in result.get('esp32_option_notes', []):
                     emit('Параметр ESP32: %s.\n' % note)
                 result['stage_seconds']['preparation'] = round(time.perf_counter() - stage_started, 3)
+                progress.finish()
                 if cache_root and firmware_package is None:
                     wait_started = time.perf_counter()
                     self._set_stage('cache_wait', 'Ожидание кэша сборки…')
+                    progress.begin('cache_wait')
                 else:
                     wait_started = None
                 context = SharedBuildWorkspace(cache_root, build_identity(command), emit, cancel_event) if cache_root and firmware_package is None else nullcontext(None)
@@ -567,11 +633,14 @@ class BuildService:
                 with port_lock, context as workspace, ExitStack() as artifacts_context:
                     if wait_started is not None:
                         result['stage_seconds']['cache_wait'] = round(time.perf_counter() - wait_started, 3)
+                        progress.finish()
                     self._check_cancelled()
                     actual = list(command)
                     if workspace:
                         sync_started = time.perf_counter()
+                        progress.begin('synchronization')
                         cache = workspace.sync(project)
+                        progress.finish()
                         result['stage_seconds']['synchronization'] = round(time.perf_counter() - sync_started, 3)
                         result['cache'] = cache
                         remap_project_library_arguments(actual, project, workspace.sketch)
@@ -582,6 +651,7 @@ class BuildService:
                     upload_sketch = sketch
                     if firmware_package is None:
                         self._check_cancelled()
+                        progress.begin('source_diagnostics')
                         result['failed_stage'] = 'Проверка исходника'
                         result['source_diagnostics'] = {
                             'stage': 'Проверка исходника', 'status': 'выполняется',
@@ -610,12 +680,15 @@ class BuildService:
                             emit(reason + '\n')
                             raise ValueError(reason)
                         result['source_diagnostics']['status'] = 'успешно'
+                        progress.finish()
                         emit('Проверка исходника: пустых вызовов .setValue() не найдено; файлов проверено: %d.\n' %
                              scanned_files)
                     package_info = None
                     if firmware_package is not None:
                         if not target:
                             raise ValueError('Готовый пакет требует явно выбранного способа загрузки.')
+                        progress.begin('validation')
+                        result['failed_stage'] = 'Проверка готового пакета'
                         mode = 'network' if target['protocol'] in ('network', 'stm32_ota') else 'wired'
                         manifest_path = Path(firmware_package) / 'flp2-export.json'
                         manifest_digest_before = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -668,6 +741,7 @@ class BuildService:
                         upload_sketch.mkdir(parents=True)
                         (upload_sketch / (sketch_name + '.ino')).write_text('// verified package\n', encoding='utf-8')
                         emit('Проверенный пакет скопирован во временный каталог; повторная проверка завершена. Компиляция пропущена.\n')
+                        progress.finish()
                     elif target:
                         artifact_root = (self.log_dir.parent.parent / 'build/upload-artifacts').resolve()
                         artifact_root.mkdir(parents=True, exist_ok=True)
@@ -695,6 +769,7 @@ class BuildService:
                         del cache_command[index:index + 2]
                     exact_cache = None
                     cache_hit = False
+                    size_lines = []
                     # Only ESP32 outputs have been verified for reuse. Other
                     # platforms may rewrite compiler properties after this point.
                     if workspace and firmware_package is None and fqbn.casefold().startswith('esp32:esp32:'):
@@ -711,10 +786,22 @@ class BuildService:
                                     raise ValueError('Входные данные изменились при чтении кэша; повторите сборку.')
                                 result['exact_build_cache_hit'] = True
                                 emit('Повторная сборка: использованы проверенные файлы для неизменных входных данных.\n')
+                                if not exact_cache.size_report:
+                                    exact_cache.size_report = recover_esp32_size_report(cache_command, artifacts)
+                                    if exact_cache.size_report:
+                                        exact_cache.add_size_report(exact_cache.size_report)
+                                if exact_cache.size_report:
+                                    for line in exact_cache.size_report:
+                                        emit(line + '\n')
+                                else:
+                                    emit('Статистика Flash/RAM отсутствует в сохранённой сборке.\n')
+                                result['size_report'] = exact_cache.size_report
+                                result['size_report_available'] = bool(exact_cache.size_report)
                     def run_step(arguments, password=None):
                         self._check_cancelled()
                         if cache_hit and len(arguments) > 1 and arguments[1] == 'compile':
                             return 0
+                        is_compile = len(arguments) > 1 and arguments[1] == 'compile'
                         emit(subprocess.list2cmdline(arguments) + '\n\n')
                         if len(arguments) > 1 and arguments[1] == 'compile':
                             result['compile_attempts'] += 1
@@ -752,7 +839,11 @@ class BuildService:
                                     stream.flush()
                                     self.events.put(('output', workspace.display_line(line) if workspace else line))
                                     lowered = line.casefold()
-                                    if (': error:' in lowered or ': fatal error:' in lowered or
+                                    if is_compile:
+                                        summary_line = size_report_line(line)
+                                        if summary_line:
+                                            size_lines.append(summary_line)
+                                    if is_compile and (': error:' in lowered or ': fatal error:' in lowered or
                                             line.lstrip().casefold().startswith(('error:', 'fatal error:', 'ошибка:', 'фатальная ошибка:')) or
                                             'text section exceeds available space in board' in lowered or
                                             'overflowed by' in lowered or 'ядро не установлено' in lowered or
@@ -762,10 +853,10 @@ class BuildService:
                                             (('превышение' in lowered or 'превышает' in lowered) and 'байт' in lowered) or
                                             'data section' in lowered or 'sram' in lowered or 'dram' in lowered or
                                             'iram' in lowered or 'область памяти' in lowered or 'озу' in lowered):
+                                        result['compiler_errors'].append((workspace.display_line(line) if workspace else line).strip())
+                                    if is_compile and is_host_oom(line) and line.strip() not in result['compiler_errors']:
                                         result['compiler_errors'].append(line.strip())
-                                    if is_host_oom(line) and line.strip() not in result['compiler_errors']:
-                                        result['compiler_errors'].append(line.strip())
-                                    elif ('cannot open linker script file' in lowered and
+                                    elif (is_compile and 'cannot open linker script file' in lowered and
                                           'memmap_default.ld' in lowered and 'invalid argument' in lowered):
                                         result['compiler_errors'].append(line.strip())
                                 if stream_closed:
@@ -795,12 +886,12 @@ class BuildService:
                     compile_started = time.perf_counter()
                     if firmware_package is not None:
                         result['code'] = 0
-                        result['compile_seconds'] = 0.0
                         result['package_upload'] = True
                     else:
                         self._check_cancelled()
                         result['failed_stage'] = 'Компиляция'
                         self._set_stage('compiling', 'Компиляция…')
+                        progress.begin('compile')
                         actual = _prepare_rp2040_link(actual, fqbn, app_root, emit)
                         auto_jobs = requested_jobs == 0
                         language = getattr(self, 'language', 'ru')
@@ -828,12 +919,17 @@ class BuildService:
                                 artifacts = retry_root
                                 retry_actual[output_index + 1] = str(retry_root)
                             result['compiler_errors'].clear()
+                            size_lines.clear()
                             emit(('The computer ran out of memory. Retrying compilation with %d jobs.\n' if english else
                                   'Компьютеру не хватило памяти. Повтор компиляции · потоков %d.\n') % retry_jobs)
                             result['jobs'] = retry_jobs
                             result['code'] = run_step(retry_actual)
                         result['compiler_exit_code'] = result['code']
+                        if not cache_hit:
+                            result['size_report'] = _size_report(size_lines)
+                            result['size_report_available'] = bool(result['size_report'])
                         result['compile_seconds'] = round(time.perf_counter() - compile_started, 3)
+                        progress.finish('success' if result['code'] == 0 else 'failed')
                         result['stage_seconds']['compile'] = result['compile_seconds']
                         if result['code'] != 0:
                             result['failure_reason'] = _compiler_failure_note(
@@ -856,6 +952,7 @@ class BuildService:
                         self._enter_finalizing()
                     if result['code'] == 0 and firmware_package is None and (target or kind in ('export', 'uf2')):
                         validation_started = time.perf_counter()
+                        progress.begin('validation')
                         result['failed_stage'] = 'Проверка результата сборки'
                         mode = ('uf2' if kind == 'uf2' else
                                 'network' if target and target['protocol'] in ('network', 'stm32_ota') else 'wired')
@@ -871,16 +968,19 @@ class BuildService:
                                            if item.is_file() and item.suffix.casefold() == '.uf2']
                             if len(uf2_outputs) != 1:
                                 raise ValueError('Сборка UF2 должна создать ровно один файл .uf2.')
+                        if not target:
+                            progress.finish()
                     if (exact_cache and not cache_hit and result['code'] == 0
                             and _optional_build_input_key(cache_command, sketch, emit) == key):
                         try:
-                            exact_cache.store(artifacts)
+                            exact_cache.store(artifacts, size_report=result.get('size_report'))
                         except Exception as exc:
                             emit('Не удалось сохранить кэш повторной сборки: %s\n' % exc)
                     if target and result['code'] != 0:
                         self._enter_finalizing()
                     if target:
-                        emit('\nВремя сборки: %.2f с. Результат: %s.\n' % (result['compile_seconds'], 'УСПЕШНО' if result['code'] == 0 else 'ОШИБКА'))
+                        if result['compile_seconds'] is not None:
+                            emit('\nВремя сборки: %.2f с. Результат: %s.\n' % (result['compile_seconds'], 'УСПЕШНО' if result['code'] == 0 else 'ОШИБКА'))
                         if result['code'] == 0:
                             if not any(path.is_file() for path in artifacts.iterdir()):
                                 result['code'] = -1
@@ -912,6 +1012,8 @@ class BuildService:
                                 if checked_image != image or checked_manifest != manifest:
                                     raise ValueError('Образ или manifest LittleFS изменился после подтверждения.')
                                 emit('Замена раздела WebUI LittleFS подтверждена пользователем.\n')
+                            if progress.active == 'validation':
+                                progress.finish()
                             # Cancellation and upload transition share one lock. Once uploading
                             # is visible, cancel() rejects the request and the uploader runs to completion.
                             with self._state_lock:
@@ -919,6 +1021,7 @@ class BuildService:
                                     raise BuildCancelled('Сборка отменена перед загрузкой.')
                                 self._stage = 'uploading'
                             result['failed_stage'] = 'Загрузка прошивки'
+                            progress.begin('upload')
                             self.events.put(('cancellable', False))
                             self.events.put(('stage', 'Прошивка STM32…' if target['protocol'].startswith('stm32_') else 'Прошивка OTA…' if target['protocol'] == 'network' else 'Прошивка через USB/COM…'))
                             upload_started = time.perf_counter()
@@ -939,11 +1042,15 @@ class BuildService:
                                             (manifest['offset'], subprocess.list2cmdline([str(image)]))])
                                     ota_password = (target.get('password') if target['protocol'] == 'network' else None)
                                     result['code'] = run_step(arguments, password=ota_password)
+                                if result['code'] != 0:
+                                    result['failure_reason'] = 'Загрузчик вернул код %s.' % result['code']
                             except Exception:
                                 result['code'] = -1
                                 raise
                             finally:
                                 result['upload_seconds'] = round(time.perf_counter() - upload_started, 2)
+                                progress.finish('success' if result['code'] == 0 else
+                                                'cancelled' if cancel_event.is_set() else 'failed')
                                 result['stage_seconds']['upload'] = result['upload_seconds']
                                 upload_label = ('приёма OTA-образа' if target['protocol'] == 'stm32_ota' and result['code'] == 0
                                                 else 'операции OTA' if target['protocol'] == 'stm32_ota'
@@ -957,6 +1064,7 @@ class BuildService:
                              (result['compile_seconds'], 'УСПЕШНО' if result['code'] == 0 else 'ОШИБКА'))
                         if result['code'] == 0:
                             export_started = time.perf_counter()
+                            progress.begin('export')
                             try:
                                 export_dir, export_files = publish_payload(artifacts, app_root, project,
                                     result['fqbn'], stamp, result['compile_seconds'],
@@ -978,6 +1086,7 @@ class BuildService:
                                     result['code'] = -1
                                     raise ValueError('Экспорт UF2 должен содержать ровно один файл .uf2.')
                                 result['uf2_file'] = uf2_files[0]
+                            progress.finish()
         except BuildCancelled as exc:
             result['cancelled'] = True
             result['code'] = -2
@@ -999,9 +1108,17 @@ class BuildService:
             self.events.put(('cancellable', False))
             self.events.put(('stage', 'Отмена…' if cancelled else 'Завершение…'))
         finally:
+            if progress.active is not None:
+                progress.finish('cancelled' if result['cancelled'] else 'failed')
             if activity_entered:
                 activity_lock.__exit__(None, None, None)
             result["seconds"] = round(time.perf_counter() - started, 2)
+            result['total_seconds'] = result['seconds']
+            result['status'] = 'cancelled' if result['cancelled'] else 'success' if result['code'] == 0 else 'failed'
+            result['stage_status'] = dict(progress.status)
+            result['stage_seconds'].update(progress.seconds)
+            result['compile_seconds'] = progress.seconds.get('compile')
+            result['upload_seconds'] = progress.seconds.get('upload')
             if result['code'] == 0:
                 result.pop('failed_stage', None)
             elapsed = result["seconds"]

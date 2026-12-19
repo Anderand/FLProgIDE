@@ -824,7 +824,12 @@ class CodeTab(ttk.Frame):
 
     def destroy(self):
         self.close_completion()
-        for token in (self.highlight_job, self.redraw_job):
+        for attribute in ('highlight_job', 'redraw_job', 'dirty_job'):
+            token = getattr(self, attribute, None)
             if token:
-                self.after_cancel(token)
+                try:
+                    self.after_cancel(token)
+                except tk.TclError:
+                    pass  # The timer or interpreter may already have been removed.
+                setattr(self, attribute, None)
         super().destroy()

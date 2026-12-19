@@ -1,4 +1,5 @@
 import sys
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -50,7 +51,12 @@ class EditorWidgetTests(unittest.TestCase):
             tab.undo()
             self.root.update()
             self.assertEqual(tab.content(), 'int value;')
-            tab.refresh_dirty()
+            # Let the scheduled refresh run. Calling it directly clears the
+            # stored timer id while leaving the Tcl callback scheduled.
+            deadline = time.monotonic() + 3
+            while tab.dirty and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(.005)
             self.assertFalse(tab.dirty)
         finally:
             tab.destroy()

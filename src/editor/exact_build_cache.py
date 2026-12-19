@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -278,6 +279,100 @@ def _manifest(root):
     return result
 
 
+_SIZE_LINE = re.compile(
+    r'^(?:Sketch uses|Скетч использует|Global variables use|Глобальные переменные используют)'
+    r'\s+[\d, ]+\s*(?:bytes|байт(?:а|ов)?)\b.*?\(\d+%\)', re.I)
+_FLASH_LINE = re.compile(r'^(?:Sketch uses|Скетч использует)\b', re.I)
+_RAM_LINE = re.compile(r'^(?:Global variables use|Глобальные переменные используют)\b', re.I)
+
+
+def size_report_line(line):
+    """Return a compiler size summary line, or None for unrelated output."""
+    if not isinstance(line, str):
+        return None
+    line = line.strip()
+    if len(line) > 512 or '\n' in line or '\r' in line or not _SIZE_LINE.match(line):
+        return None
+    return line
+
+
+def _size_report(report):
+    if not isinstance(report, list) or len(report) != 2:
+        return None
+    lines = [size_report_line(line) for line in report]
+    if not all(lines) or not any(_FLASH_LINE.match(line) for line in lines) or not any(
+            _RAM_LINE.match(line) for line in lines):
+        return None
+    return lines
+
+
+def _read_manifest(path):
+    value = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(value, dict):
+        raise ValueError('Invalid cache manifest')
+    if isinstance(value.get('files'), dict):
+        report = _size_report(value.get('size_report'))
+        if report is None:
+            raise ValueError('Invalid size report')
+        return value['files'], report
+    # Legacy entries contain only the file manifest.
+    return value, None
+
+
+def recover_esp32_size_report(command, artifacts):
+    """Measure a verified legacy ELF using the selected platform's size recipe.
+
+    Only the size executable is invoked, with fixed arguments. Unknown recipes,
+    ambiguous artifacts and missing properties leave the report unavailable.
+    """
+    try:
+        command = [str(value) for value in command]
+        fqbn = command[command.index('--fqbn') + 1]
+        config = command[command.index('--config-file') + 1]
+        if not fqbn.casefold().startswith('esp32:esp32:'):
+            return None
+        elfs = list(Path(artifacts).glob('*.elf'))
+        if len(elfs) != 1 or not elfs[0].is_file() or _link(elfs[0]):
+            return None
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        details = subprocess.run([command[0], 'board', 'details', '--config-file', config,
+                                  '--fqbn', fqbn, '--show-properties=expanded'],
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                 timeout=30, creationflags=flags, check=True)
+        properties = dict(line.split('=', 1) for line in details.stdout.splitlines() if '=' in line)
+        maximum = int(properties['upload.maximum_size'])
+        ram_maximum = int(properties['upload.maximum_data_size'])
+        if maximum <= 0 or ram_maximum <= 0:
+            return None
+        size_name = properties['compiler.size.cmd']
+        if not re.fullmatch(r'(?:xtensa(?:-[a-z0-9]+)*|riscv32(?:-[a-z0-9]+)*)-elf-size(?:\.exe)?',
+                            size_name, re.I):
+            return None
+        if os.name == 'nt' and not size_name.casefold().endswith('.exe'):
+            size_name += '.exe'
+        compiler_path = Path(properties['compiler.path'])
+        if not compiler_path.is_absolute() or not (compiler_path / size_name).is_file():
+            return None
+        patterns = [re.compile(properties[key]) for key in ('recipe.size.regex', 'recipe.size.regex.data')]
+        output = subprocess.run([str(compiler_path / size_name), '-A', str(elfs[0])],
+                                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                timeout=15, creationflags=flags, check=True).stdout
+        values = []
+        for pattern in patterns:
+            matches = [match for line in output.splitlines() if (match := pattern.search(line))]
+            if not matches:
+                return None
+            values.append(sum(int(match.group(1)) for match in matches))
+        flash, ram = values
+        if flash > maximum or ram > ram_maximum or flash < 0 or ram < 0:
+            return None
+        return [f'Sketch uses {flash} bytes ({flash * 100 // maximum}%) of program storage space. Maximum is {maximum} bytes.',
+                f'Global variables use {ram} bytes ({ram * 100 // ram_maximum}%) of dynamic memory, '
+                f'leaving {ram_maximum - ram} bytes for local variables. Maximum is {ram_maximum} bytes.']
+    except (OSError, ValueError, KeyError, IndexError, TypeError, re.error, subprocess.SubprocessError):
+        return None
+
+
 class ExactBuildCache:
     """Publish and restore complete output directories with integrity checks."""
     MAX_ENTRIES = 16
@@ -287,15 +382,19 @@ class ExactBuildCache:
             raise ValueError('Invalid cache key')
         self.root = Path(root)
         self.entry = self.root / key
+        self.size_report = None
 
-    def restore(self, destination):
+    def restore(self, destination, *, require_size_report=False):
         destination = Path(destination)
+        self.size_report = None
         try:
             if not destination.is_dir() or _link(destination) or any(destination.iterdir()):
                 return False
             if not self.entry.is_dir() or _link(self.entry):
                 return False
-            expected = json.loads((self.entry / 'manifest.json').read_text(encoding='utf-8'))
+            expected, report = _read_manifest(self.entry / 'manifest.json')
+            if require_size_report and report is None:
+                return False
             source = self.entry / 'payload'
             if not expected or _manifest(source) != expected:
                 return False
@@ -310,12 +409,16 @@ class ExactBuildCache:
                 except OSError:
                     destination.mkdir(exist_ok=True)
                     return False
+            self.size_report = report
             return True
         except (OSError, ValueError, TypeError):
             return False
 
-    def store(self, source):
+    def store(self, source, size_report=None):
         try:
+            report = _size_report(size_report) if size_report is not None else None
+            if size_report is not None and report is None:
+                return False
             source = Path(source)
             expected = _manifest(source)
             if not expected:
@@ -329,16 +432,53 @@ class ExactBuildCache:
                 shutil.copytree(source, staged / 'payload')
                 if _manifest(staged / 'payload') != expected:
                     return False
-                (staged / 'manifest.json').write_text(json.dumps(expected, sort_keys=True), encoding='utf-8')
+                manifest = {'files': expected, 'size_report': report} if report else expected
+                (staged / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
                 try:
                     staged.rename(self.entry)
                 except OSError:
-                    # A concurrent publisher may have won. Never overwrite it.
-                    return False
+                    # A legacy entry can be enriched only when its verified
+                    # payload is byte-for-byte identical to this compilation.
+                    if not report or not self.entry.is_dir() or _link(self.entry):
+                        return False
+                    old_files, old_report = _read_manifest(self.entry / 'manifest.json')
+                    if old_report or old_files != expected or _manifest(self.entry / 'payload') != expected:
+                        return False
+                    replacement = self.entry / ('.manifest-' + os.path.basename(temporary) + '.tmp')
+                    try:
+                        with replacement.open('x', encoding='utf-8') as stream:
+                            json.dump(manifest, stream, sort_keys=True)
+                        os.replace(replacement, self.entry / 'manifest.json')
+                    finally:
+                        replacement.unlink(missing_ok=True)
             self._prune()
             return True
         except (OSError, ValueError, TypeError):
             return False
+
+    def add_size_report(self, report):
+        """Enrich a verified legacy entry after measuring its restored ELF."""
+        report = _size_report(report)
+        if not report:
+            return False
+        replacement = None
+        try:
+            if not self.entry.is_dir() or _link(self.entry):
+                return False
+            files, previous = _read_manifest(self.entry / 'manifest.json')
+            if previous or not files or _manifest(self.entry / 'payload') != files:
+                return False
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.manifest-',
+                                             suffix='.tmp', dir=self.entry, delete=False) as stream:
+                replacement = Path(stream.name)
+                json.dump({'files': files, 'size_report': report}, stream, sort_keys=True)
+            os.replace(replacement, self.entry / 'manifest.json')
+            return True
+        except (OSError, ValueError, TypeError):
+            return False
+        finally:
+            if replacement is not None:
+                replacement.unlink(missing_ok=True)
 
     def _prune(self):
         """Remove only validated cache entries, oldest first, on a best-effort basis."""
@@ -355,7 +495,7 @@ class ExactBuildCache:
                             name != 'manifest.json' and not name.startswith('payload/')
                             for name in files):
                         continue
-                    manifest = json.loads(files['manifest.json'].read_text(encoding='utf-8'))
+                    manifest, _report = _read_manifest(files['manifest.json'])
                     if not manifest or _manifest(entry / 'payload') != manifest:
                         continue
                     size = sum(item[0] for item in manifest.values())
