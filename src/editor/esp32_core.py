@@ -25,6 +25,7 @@ def resolve_esp32_fqbn(cli, config, fqbn, version, settings=None):
         raise ValueError('Выберите плату ESP32.')
     service = BoardService(cli or '', config, Path(config).parent)
     details = service.details(base, settings)
+    base = split_fqbn(details['fqbn'])[0]
     allowed = {menu['option']: {value['value'] for value in menu['values']}
                for menu in details['config_options']}
     resolved, notes, invalid = {}, [], []

@@ -227,6 +227,26 @@ class BoardService:
         if not platform:
             raise ValueError('Пакет платы не установлен: ' + base)
         props = self.properties(platform['folder'], 'boards', board)
+        # Some Classic projects saved the build.board macro as the board ID.
+        # Accept this known spelling only when the installed FLProg definition
+        # explicitly identifies the same macro.
+        if board + '.name' not in props and base == 'esp32:esp32:esp32c6_dev_eis':
+            target = 'esp32c6_eis'
+            candidate = self.properties(platform['folder'], 'boards', target)
+            macro = None
+            for filename in ('boards.txt', 'boards.local.txt'):
+                path = platform['folder'] / filename
+                lines = self.cached_file(path, lambda p: p.read_text(encoding='utf-8-sig').splitlines()) or []
+                for line in lines:
+                    key, separator, value = line.partition('=')
+                    if separator and key.strip() == target + '.build.board':
+                        macro = value.strip()
+            if (macro == 'ESP32C6_DEV_EIS' and
+                    is_flprog_board({'name': candidate.get(target + '.name', ''), 'fqbn': 'esp32:esp32:' + target})):
+                board = target
+                base = 'esp32:esp32:' + target
+                fqbn = make_fqbn(base, overrides)
+                props = candidate
         if board + '.name' not in props:
             raise ValueError('Плата не найдена в установленном пакете: ' + base)
         options = []

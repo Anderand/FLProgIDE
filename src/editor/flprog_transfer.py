@@ -196,7 +196,7 @@ def compilation_profile(path, board_service):
     warnings = preferences.get('compiler.warning_level', 'default')
     if warnings not in ('none', 'default', 'more', 'all'):
         raise ValueError('Неизвестный compiler.warning_level: ' + warnings)
-    profile = {'fqbn': make_fqbn(base, options), 'board_name': details['name'],
+    profile = {'fqbn': make_fqbn(details.get('fqbn', base), options), 'board_name': details['name'],
                'warnings': warnings, 'verbose': preferences.get('build.verbose', 'false').lower() == 'true'}
     if skipped:
         profile['legacy_confirmation'] = {'source_fqbn': make_fqbn(base, {key[7:]: value

@@ -54,6 +54,8 @@ def _board_properties(cli, config, fqbn):
     platform = service._installed_platform(vendor, arch)
     if not platform:
         return None, None, None
+    details = service.details(fqbn)
+    board = split_fqbn(details['fqbn'])[0].split(':')[2]
     raw = {}
     for filename in ('boards.txt', 'boards.local.txt'):
         source = platform['folder'] / filename
@@ -76,7 +78,6 @@ def _board_properties(cli, config, fqbn):
             raise ValueError('Неизвестное значение параметра платы %s: %s' % (menu, choice))
         prefix = 'menu.' + menu + '.' + choice + '.'
         props.update({key[len(prefix):]: value for key, value in raw.items() if key.startswith(prefix)})
-    details = service.details(fqbn)
     return platform, props, details
 
 

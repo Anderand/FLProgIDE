@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "messages": {
-    "application.name": "FLProg IDE 0.18.12",
+    "application.name": "FLProg IDE 0.18.13",
     "Подготовка сборки": "Preparing build",
     "Ожидание кэша сборки": "Waiting for build cache",
     "Синхронизация проекта": "Synchronizing project",
